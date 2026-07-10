@@ -82,24 +82,62 @@ firebase functions:secrets:set LAOZHANG_API_KEY  # Set API key in Secret Manager
 - `CreditService` - User credit management for API calls
 - `GalleryService` - Firebase Storage image gallery
 
-**Navigation**: Tab-based with `HomeNavBar` containing:
-- Describe screen (text-based outfit generation)
+**Navigation**: Tab-based with `HomeNavBar` containing 5 tabs:
+- Describe screen ("Style Me" — tile catalog + custom text, the primary tab)
 - AI Try-On screen (multi-garment upload)
 - Outfit Try-On screen (reference-based copy)
 - Gallery screen (saved results)
-- Profile screen (settings, themes)
+- Profile screen (settings, themes) — index 4 (app bar hidden there)
+
+**IMPORTANT (owner decision)**: do NOT merge the AI Try-On and Outfit Try-On
+tabs into one wrapper tab — this was tried and explicitly reverted. The owner
+wants the two upload modes as separate top-level tabs; a segmented toggle
+inside one tab is too easy to miss.
 
 ### Screen → Service → Function → Prompt Mapping
 
 **CRITICAL**: This app has THREE distinct outfit generation features. Each uses a different prompt and function.
 
 #### 1. Describe Screen (`lib/screens/describe_screen.dart`)
-**Purpose**: Generate outfit from text description + style vibes
+**Purpose**: Tile-first outfit generation (default: Styles mode) with optional free text (Custom mode)
+- **Styles mode (default)**: browsable outfit catalog — 143 outfits in 12 categories
+  (`lib/data/outfit_catalog.dart`, rendered by `lib/widgets/outfit_style_island.dart`).
+  First Trending outfit is pre-selected; the tile's `prompt` is sent as `userDescription`.
+  Tile preview images live in `assets/icons/catalog/` (generated via
+  `tools/outfit-tile-gen/gen-catalog-tiles.js`; island shows a placeholder icon for
+  missing tiles).
+- **Custom mode**: text description + style vibes (original behavior)
 - **Service**: `DescribeOutfitService` → `FirebaseDescribeOutfitService`
 - **Cloud Function**: `generateFromDescription` (functions/src/index.ts)
 - **Prompt Location**: `functions/src/prompts.ts` → `buildDescribePrompt()`
-- **Input**: 1 selfie + text description + vibes/tags
-- **Output**: Styled outfit based on text description
+- **Input**: 1 selfie + outfit brief (tile prompt or typed text)
+- **Output**: Styled outfit
+
+#### Tile images & featured drops (mirrors HairAI)
+- **Tile style**: photoreal editorial lookbook, faceless (cropped at the chin),
+  warm-grey studio backdrop — NOT the vector mannequin used for hair.
+- **Generation UI**: `tools/outfit-tile-gen/` (`npm start` → localhost:3001).
+  Approve copies the PNG into `assets/icons/catalog/`; progress in `progress.json`.
+- **Usage stats**: styles-mode generations increment `style_stats/{slug}`
+  (describe_screen `_trackStyleUsage`).
+- **Dynamic collections**: `FeaturedStylesService` reads `config/featured`
+  (kill switch) + `featured_collections` (needs `previewImageUrl` on each style);
+  the island prepends them before local categories. Publish with
+  `functions/seed-most-tried.js` (top 5 by usage) and `functions/seed-featured.js`
+  (Just Dropped; drop PNGs go in `tools/outfit-tile-gen/drops/`).
+- Firestore rules for these collections exist in firestore.rules — deploy with
+  `firebase deploy --only firestore:rules`.
+
+#### Onboarding flow (tier-aware, mirrors HairAI)
+PageView has 3 pages: Screen 1 (hook) → Screen 3 (selfie + style island, free
+generation) → Screen 8 (paywall). The generation chain pushed from Screen 3:
+Screen 4 (FREE `generateOnboardingOutfit`) → Screen 5 (first reveal; native review
+prompt fires here for users with 0 credits, i.e. Tier B/C) → "Try Another Style" →
+Screen 6 (second picker, selfie locked) → Screen 7 (credit-consuming generation;
+0-credit users hit the paywall here) → Screen 9 (second reveal; review prompt for
+Tier A) → paywall. The review prompt is once-per-lifetime via the shared
+`review_requested` SharedPreferences flag. Screen 2 (old profile setup) and the old
+info screens 6/7 are no longer in the flow.
 
 #### 2. AI Try-On Screen (`lib/screens/ai_try_on_screen.dart`)
 **Purpose**: Upload multiple clothing items (1-6) and see them combined on your photo
@@ -117,6 +155,52 @@ firebase functions:secrets:set LAOZHANG_API_KEY  # Set API key in Secret Manager
 - **Prompt Location**: `functions/src/prompts.ts` → `OUTFIT_PROMPT` (constant)
 - **Input**: 1 selfie + 1 reference image (full outfit)
 - **Output**: Subject wearing the exact outfit from the reference image
+
+### Country tier system (functions/src/tiers.ts)
+
+Per-country free-credit allowance to curb API cost in low-converting regions
+(ported from HairAI). `resolveTierForCountry(country)` → Tier A (generous:
+1 initial + 1/30d, cap 1) / B / C (0 free) / blocked. Safety: absent country →
+Tier A; fails open to A on any error; live kill switch + list overrides at
+Firestore `config/tiers` (`enabled: false` disables tiering). Wired into
+`initializeUserCredits` (reads `country` from the client) and
+`grantMonthlyCredits`; `generateOnboardingOutfit` enforces `blocked` +
+`freeOnboardingAllowed`. Existing users (already have credits+plan) are never
+re-tiered. Client sends device country from `credit_service.dart`. Tier fields
+are server-only (not in firestore.rules `allowedKeys`). Do NOT lower
+`PLAN_CONFIG.free` — `setUserPlan` is client-reachable and caps credits, so a
+lower free cap could shave existing balances.
+
+### RevenueCat webhook (functions/src/revenuecat-webhook.ts)
+
+Server-side purchase processing (ported from HairAI). Products: outfiti_premium_monthly
+(50cr/monthly_pro), stylecredits_15pack (15), stylecredits_5pack (5). Idempotent via
+`processedTransactions/{transactionId}`.
+**SHADOW MODE**: granting is gated behind Firestore `config/webhook.grantsEnabled`
+(absent/false = log-only, no writes; true = active). Ships OFF so it can be deployed
+while the client still grants client-side — no double-grant. Flip to true ONLY in the
+same release that removes the client grant calls (onboarding_screen_8.dart,
+paywall_modal.dart, credit_topup_modal.dart). Needs secret REVENUECAT_WEBHOOK_SECRET
+(same value as the RevenueCat dashboard Authorization header) set before deploy.
+Free tier is 1 credit / 1 max (PLAN_CONFIG in both credits.ts and the webhook must match);
+credit reductions are never applied on downgrade — purchased credits are preserved.
+**Legacy-app cutover**: the client callables (handlePurchaseSuccess, handleCreditTopUp,
+handleCreditTopUp5Pack) call `webhookGrantsEnabled()` (config-flags.ts) and no-op with a
+success response when the flag is on — so even old installed app versions never
+double-grant once the webhook goes live. Flip `config/webhook.grantsEnabled: true` to cut
+over (single switch, instantly reversible; no app release required).
+
+### Weekly "Most Tried" push (functions/src/notifications.ts)
+
+`sendWeeklyMostTried` (scheduled Thu 7pm ET) aggregates the week's top outfits from
+`style_stats` (written by describe_screen `_trackStyleUsage` on every styles-mode
+generation), refreshes the in-app `most-tried-weekly` featured row (#1–#5), sends ONE
+FCM push to all `fcmTokens`, then RESETS `style_stats` so each week is fresh. Inert until
+`config/notification.mostTriedEnabled: true`. Client: `notification_service.dart`
+(permission + token→`fcmTokens/{uid}`, default sound) init'd in main.dart AuthWrapper;
+deps firebase_messaging + flutter_local_notifications; Android POST_NOTIFICATIONS +
+default_notification_channel_id "drops". iOS needs an APNs auth key uploaded to Firebase
++ Push Notifications capability in Xcode.
 
 ### Firebase Backend (functions/src/)
 

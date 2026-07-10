@@ -6,15 +6,25 @@ import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
+import '../../data/outfit_catalog.dart';
+import '../../models/outfit_data.dart';
 import '../../services/user_profile_service.dart';
+import '../../widgets/outfit_style_island.dart';
 import '../ai_try_on_screen.dart'; // Import for OutfitStyleData and widgets
 import 'onboarding_screen_4.dart';
 
+/// Two selection paths for the outfit picker.
+/// `styles` shows the category pills + outfit tile grid (with inline shuffle).
+/// `custom` shows the free-text description field with optional vibes.
+enum _PickerMode { styles, custom }
+
 /// Onboarding Screen 3 - Interactive outfit generation demo
-/// Users get a guided taste of the describe feature during onboarding
+/// Users get a guided taste of the styles feature during onboarding
 /// Uses FREE onboarding generation (no credits consumed)
 class OnboardingScreen3 extends StatefulWidget {
-  const OnboardingScreen3({super.key});
+  final VoidCallback? onImageLoaded;
+
+  const OnboardingScreen3({super.key, this.onImageLoaded});
 
   @override
   State<OnboardingScreen3> createState() => _OnboardingScreen3State();
@@ -24,6 +34,8 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
   // State management
   Uint8List? _userImage;
   OutfitStyleData? _selectedStyleData;
+  OutfitData? _selectedOutfit;
+  _PickerMode _mode = _PickerMode.styles;
   String _description = '';
   bool _isLoadingProfileImage = false; // Track if loading profile image
   double _imageAspectRatio = 3 / 4; // Default aspect ratio (width/height)
@@ -199,11 +211,22 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
     ),
   ];
 
-  bool get _canGenerate => _userImage != null && _description.trim().isNotEmpty;
+  bool get _canGenerate =>
+      _userImage != null &&
+      (_mode == _PickerMode.styles
+          ? _selectedOutfit != null
+          : _description.trim().isNotEmpty);
 
   @override
   void initState() {
     super.initState();
+
+    // Pre-select the first Trending outfit so the onboarding generate path
+    // is one tap away once the photo is added.
+    final trending = outfitCatalog['Trending'];
+    if (trending != null && trending.isNotEmpty) {
+      _selectedOutfit = trending.first;
+    }
 
     // Listen to text changes
     _descriptionController.addListener(() {
@@ -278,6 +301,7 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
             _imageAspectRatio = aspectRatio;
             _isLoadingProfileImage = false;
           });
+          widget.onImageLoaded?.call();
         }
       } else {
         if (mounted) {
@@ -324,6 +348,7 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
             _imageAspectRatio = aspectRatio;
             _isLoadingProfileImage = false;
           });
+          widget.onImageLoaded?.call();
         }
       }
     } catch (e) {
@@ -372,17 +397,23 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
   void _generateOutfit() {
     if (!_canGenerate) return;
 
-    // Determine which style description to use
-    final targetStyle = _isCustomStyleSelected
-        ? _customStyleDescription
-        : (_selectedStyleData?.description ?? '');
+    // Styles mode: the tile's outfit brief IS the description.
+    // Custom mode: user's typed text plus optional style-direction vibes.
+    final isStylesMode = _mode == _PickerMode.styles;
+    final outfitDescription =
+        isStylesMode ? _selectedOutfit!.prompt : _description.trim();
+    final targetStyle = isStylesMode
+        ? ''
+        : _isCustomStyleSelected
+            ? _customStyleDescription
+            : (_selectedStyleData?.description ?? '');
 
     // Navigate to Screen 4 (processing screen) with parameters
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (context) => OnboardingScreen4(
           userImage: _userImage!,
-          description: _description.trim(),
+          description: outfitDescription,
           targetColor: targetStyle,
           aspectRatio: _imageAspectRatio,
         ),
@@ -406,7 +437,7 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
     );
   }
 
-  // Upload view with description input and style selector
+  // Upload view: photo, mode selector, then tile picker or free-text input.
   Widget _buildUploadView(ThemeData theme, ColorScheme colorScheme) {
     return Padding(
       key: const ValueKey('upload'),
@@ -423,17 +454,120 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
 
           const SizedBox(height: 12),
 
-          // Description Input - compact
-          _buildDescriptionInput(theme, colorScheme),
+          // Mode selector: Styles (catalog tiles) vs Custom (free text)
+          _buildModeSelector(theme, colorScheme),
 
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
 
-          // Style Selector with inline Generate button
-          _buildStyleSelectorWithAction(theme, colorScheme),
+          // Body swaps based on mode
+          if (_mode == _PickerMode.styles) ...[
+            OutfitStyleIsland(
+              selectedStyle: _selectedOutfit,
+              onStyleSelected: (style) {
+                setState(() {
+                  _selectedOutfit = style;
+                });
+              },
+            ),
+            const SizedBox(height: 12),
+            _buildStylesActionBar(theme, colorScheme),
+          ] else ...[
+            _buildDescriptionInput(theme, colorScheme),
+            const SizedBox(height: 12),
+            // Style Selector with inline Generate button
+            _buildStyleSelectorWithAction(theme, colorScheme),
+          ],
 
           const SizedBox(height: 12),
         ],
       ),
+    );
+  }
+
+  // Mode selector — two segments swap the picker body below.
+  Widget _buildModeSelector(ThemeData theme, ColorScheme colorScheme) {
+    return SizedBox(
+      width: double.infinity,
+      child: SegmentedButton<_PickerMode>(
+        segments: const [
+          ButtonSegment(
+            value: _PickerMode.styles,
+            label: Text('Styles'),
+            icon: Icon(Icons.style_outlined, size: 16),
+          ),
+          ButtonSegment(
+            value: _PickerMode.custom,
+            label: Text('Custom'),
+            icon: Icon(Icons.edit_outlined, size: 16),
+          ),
+        ],
+        selected: {_mode},
+        showSelectedIcon: false,
+        onSelectionChanged: (selection) {
+          HapticFeedback.lightImpact();
+          setState(() {
+            _mode = selection.first;
+            if (_mode == _PickerMode.custom) {
+              _selectedOutfit = null;
+            } else {
+              _descriptionController.clear();
+              _description = '';
+              final trending = outfitCatalog['Trending'];
+              if (trending != null && trending.isNotEmpty) {
+                _selectedOutfit = trending.first;
+              }
+            }
+          });
+        },
+        style: ButtonStyle(
+          visualDensity: VisualDensity.compact,
+          textStyle: WidgetStateProperty.all(
+            const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+          ),
+          backgroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return colorScheme.secondary;
+            }
+            return colorScheme.surfaceContainerHighest;
+          }),
+          foregroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return colorScheme.onSecondary;
+            }
+            return colorScheme.onSurfaceVariant;
+          }),
+          side: WidgetStateProperty.all(
+            BorderSide(color: colorScheme.outline.withValues(alpha: 0.2)),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Bottom action bar for Styles mode — selected look name + Generate button.
+  Widget _buildStylesActionBar(ThemeData theme, ColorScheme colorScheme) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Flexible(
+          child: Text(
+            _selectedOutfit != null
+                ? _selectedOutfit!.name
+                : 'Pick a look above',
+            style: theme.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w600,
+              color: _selectedOutfit != null
+                  ? colorScheme.secondary
+                  : colorScheme.onSurfaceVariant,
+              fontSize: 13,
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        const SizedBox(width: 12),
+        _buildGenerateButton(colorScheme),
+      ],
     );
   }
 

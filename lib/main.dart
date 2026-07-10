@@ -17,6 +17,7 @@ import 'services/outfit_service.dart';
 import 'services/credit_service.dart';
 import 'services/review_prompt_service.dart';
 import 'services/onboarding_service.dart';
+import 'services/notification_service.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 void main() async {
@@ -98,6 +99,17 @@ class AuthWrapper extends StatefulWidget {
 
 class _AuthWrapperState extends State<AuthWrapper> {
   final OnboardingService _onboardingService = OnboardingService();
+
+  @override
+  void initState() {
+    super.initState();
+    // Set up push: permission prompt (first launch), FCM token collection, and
+    // foreground display. Runs after the first frame so the native permission
+    // dialog appears over the loaded UI. Fully guarded — never blocks startup.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      NotificationService().initialize();
+    });
+  }
 
   /// Checks if user profile exists and has required fields.
   /// If not, attempts to recover by calling setupUserProfile.

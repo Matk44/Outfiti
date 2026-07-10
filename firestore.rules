@@ -21,9 +21,16 @@ service cloud.firestore {
     // ============================================================
 
     // Validate user profile data for creation
+    // SECURITY: server-managed credit/tier fields can NEVER be included in a
+    // client create — without this denial, a crafted FIRST write could seed
+    // credits/plan directly (initializeUserCredits would then see them as
+    // "already initialized" and accept the forged balance). Only Cloud
+    // Functions (Admin SDK) may ever write these.
     function isValidUserProfile() {
       let data = request.resource.data;
+      let serverOnlyFields = ['credits', 'maxCredits', 'plan', 'lastMonthlyGrant', 'usedFreeOnboardingGeneration', 'activeGenerations', 'lastGenerationAt', 'freeMonthlyCredits', 'tier', 'freeOnboardingAllowed', 'blocked', 'country'];
       return data.keys().hasAll(['uid', 'email', 'displayName', 'profileImageUrl', 'os', 'lastLoginTime'])
+        && !data.keys().hasAny(serverOnlyFields)
         && data.uid is string
         && data.email is string
         && data.displayName is string
@@ -47,7 +54,9 @@ service cloud.firestore {
 
       // CRITICAL: These fields are PROTECTED and can NEVER be modified by clients
       // Only Cloud Functions with Admin SDK can modify these fields
-      let protectedFields = ['credits', 'maxCredits', 'plan', 'lastMonthlyGrant', 'createdAt', 'uid', 'email', 'usedFreeOnboardingGeneration', 'activeGenerations', 'lastGenerationAt'].toSet();
+      // (includes the country-tier fields: freeMonthlyCredits, tier,
+      // freeOnboardingAllowed, blocked, country)
+      let protectedFields = ['credits', 'maxCredits', 'plan', 'lastMonthlyGrant', 'createdAt', 'uid', 'email', 'usedFreeOnboardingGeneration', 'activeGenerations', 'lastGenerationAt', 'freeMonthlyCredits', 'tier', 'freeOnboardingAllowed', 'blocked', 'country'].toSet();
 
       // Allowed fields that users CAN update
       let allowedKeys = ['displayName', 'profileImageUrl', 'profileImageScale', 'profileImageOffsetX', 'profileImageOffsetY', 'lastLoginTime', 'os', 'onboardingCompleted', 'onboardingCompletedAt', 'signedUpDuringOnboarding', 'selectedTheme'].toSet();
@@ -110,6 +119,41 @@ service cloud.firestore {
       // Only Cloud Functions (Admin SDK) can create processed transaction records
       // This prevents users from tampering with transaction processing
       allow write: if false;
+    }
+
+    // ============================================================
+    // FEATURED OUTFITS (weekly drops) — read-only catalog content
+    // ============================================================
+    // Server-pushed outfit collections shown in the style picker.
+    // Read-only to signed-in clients; content is published ONLY via the
+    // Firebase console / Admin SDK (writes blocked for clients).
+    match /config/featured {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    match /featured_collections/{collectionId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    // ============================================================
+    // STYLE USAGE STATS — powers the weekly "Most Tried" collection
+    // ============================================================
+    // Per-outfit usage counters. Signed-in clients increment on each
+    // generation; the weekly Cloud Function (Admin SDK) reads these to build
+    // the "Most Tried" drop and then resets them. Low-stakes analytics.
+    match /style_stats/{styleId} {
+      allow read, write: if isAuthenticated();
+    }
+
+    // ============================================================
+    // FCM TOKENS — for weekly push notifications
+    // ============================================================
+    // Each user owns their own push-token document. The Cloud Function reads
+    // these via Admin SDK to send; the user writes their own on token refresh.
+    match /fcmTokens/{userId} {
+      allow read, write: if isOwner(userId);
     }
 
     // ============================================================

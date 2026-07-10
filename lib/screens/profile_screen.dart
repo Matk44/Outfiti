@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_storage/firebase_storage.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import '../providers/theme_provider.dart';
@@ -85,7 +86,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         content: const Text(
           'This will permanently delete your account and all associated data including:\n\n'
           '• Your profile information\n'
-          '• All saved hairstyle images\n'
+          '• All saved outfit images\n'
           '• Your credit balance\n'
           '• All app settings\n\n'
           'This action cannot be undone. Are you sure you want to continue?',
@@ -219,29 +220,40 @@ class _ProfileScreenState extends State<ProfileScreen> {
       throw Exception('No user logged in');
     }
 
-    // Delete user data from Firestore
+    // Delete user data from Firestore and Storage
     final firestore = FirebaseFirestore.instance;
+    final storage = FirebaseStorage.instance;
 
-    // Delete user profile document
-    await firestore.collection('users').doc(userId).delete();
-
-    // Delete user credits document
-    await firestore.collection('userCredits').doc(userId).delete();
-
-    // Delete user gallery images from Firestore (if you have a collection for that)
-    // Note: This deletes the Firestore documents, not the Storage files
-    final gallerySnapshot = await firestore
-        .collection('users')
-        .doc(userId)
-        .collection('gallery')
-        .get();
-
-    for (var doc in gallerySnapshot.docs) {
-      await doc.reference.delete();
+    // Delete profile image from Firebase Storage
+    try {
+      final profileImageRef = storage.ref().child('profile_images/$userId/profile.jpg');
+      await profileImageRef.delete();
+      debugPrint('Profile image deleted from Storage');
+    } catch (e) {
+      // Image may not exist, continue with deletion
+      debugPrint('Profile image not found in Storage (may not exist): $e');
     }
 
-    // Delete any other user-related collections here
-    // Example: saved hairstyles, favorites, etc.
+    // Delete user gallery images from Firestore subcollection
+    // Note: This deletes the Firestore documents, not the Storage files
+    try {
+      final gallerySnapshot = await firestore
+          .collection('users')
+          .doc(userId)
+          .collection('gallery')
+          .get();
+
+      for (var doc in gallerySnapshot.docs) {
+        await doc.reference.delete();
+      }
+      debugPrint('Gallery subcollection deleted');
+    } catch (e) {
+      debugPrint('Error deleting gallery subcollection: $e');
+    }
+
+    // Delete user profile document (includes credits and all other user data)
+    await firestore.collection('users').doc(userId).delete();
+    debugPrint('User profile document deleted');
 
     // Delete Firebase Authentication account
     // This will automatically sign out the user

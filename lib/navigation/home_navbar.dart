@@ -41,7 +41,7 @@ class _HomeNavBarState extends State<HomeNavBar> {
     super.dispose();
   }
 
-  // Screen widgets for each tab (reordered: Describe, Style, Copy, Gallery, Profile)
+  // Screen widgets for each tab (Describe, AI Try-On, Copy, Gallery, Profile)
   final List<Widget> _screens = const [
     DescribeScreen(),
     AITryOnScreen(),
@@ -54,7 +54,7 @@ class _HomeNavBarState extends State<HomeNavBar> {
   final List<Map<String, String>> _screenMetadata = const [
     {
       'title': 'Style Me',
-      'subtitle': 'Describe the vibe. We’ll style you.',
+      'subtitle': 'Pick a look — or describe it. We’ll style you.',
     },
     {
       'title': 'Style With Any Clothes',

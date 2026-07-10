@@ -42,6 +42,12 @@ export {
 export { handlePurchaseSuccess, handleRestorePurchase } from './purchase';
 export { processSubscriptionRenewals } from './subscription-credits';
 
+// RevenueCat Webhook Handler — server-side purchase processing.
+// SHIPS IN SHADOW MODE: grants are gated behind config/webhook.grantsEnabled
+// (default off = log-only), so deploying it does NOT interfere with the live
+// client-side purchase flow. See revenuecat-webhook.ts.
+export { revenuecatWebhook } from './revenuecat-webhook';
+
 // ============================================================
 // USER INITIALIZATION & BACKFILL EXPORTS
 // ============================================================
@@ -50,19 +56,26 @@ export { processSubscriptionRenewals } from './subscription-credits';
 export { onUserCreated } from './auth-triggers';
 export { backfillMissingUsers } from './backfill-users';
 
+// ============================================================
+// PUSH NOTIFICATIONS
+// ============================================================
+// Weekly "Most Tried" push (Thursday 7pm ET) + in-app row refresh + counter
+// reset. Inert until config/notification.mostTriedEnabled === true. See
+// notifications.ts.
+export { sendWeeklyMostTried } from './notifications';
+
 // Define the secret for the API key (stored in Secret Manager)
 const laozhangApiKey = defineSecret('LAOZHANG_API_KEY');
 
 // API configuration - Google Native Format for aspect ratio control
-const API_URL = 'https://api.laozhang.ai/v1beta/models/gemini-3-pro-image-preview:generateContent';
+const API_URL = 'https://api.laozhang.ai/v1beta/models/gemini-3.1-flash-image-preview:generateContent';
 
 // Common function options
 const functionOptions = {
   timeoutSeconds: 300, // 5 minutes for AI image generation
   memory: '1GiB' as const,
   secrets: [laozhangApiKey],
-  // enforceAppCheck: true, // Reject requests with missing or invalid App Check tokens
-  // TODO: Re-enable App Check after testing
+  enforceAppCheck: true, // Reject requests with missing or invalid App Check tokens
 };
 
 // Google Native Format response interface
@@ -494,6 +507,28 @@ export const generateOnboardingOutfit = onCall(functionOptions, async (request) 
     }
 
     const userData = userDoc.data();
+
+    // Region block: no free generation (and no API spend) for blocked regions.
+    // Field is absent for existing users, so this only affects newly-blocked
+    // accounts.
+    if (userData?.blocked === true) {
+      throw new HttpsError(
+        'permission-denied',
+        'Outfit generation isn’t available in your region yet.',
+        { errorCode: 'region_blocked' }
+      );
+    }
+
+    // Region tier with no free onboarding allowance: paywall before generating.
+    // Absent => allowed (legacy/existing users and Tiers A/B/C).
+    if (userData?.freeOnboardingAllowed === false) {
+      throw new HttpsError(
+        'failed-precondition',
+        'A purchase is required to generate in your region.',
+        { errorCode: 'no_free_onboarding' }
+      );
+    }
+
     if (userData?.usedFreeOnboardingGeneration === true) {
       alreadyUsed = true;
       return;
@@ -515,59 +550,74 @@ export const generateOnboardingOutfit = onCall(functionOptions, async (request) 
 
   console.log(`User ${uid} using FREE onboarding generation (no credits consumed)`);
 
-  // Map aspect ratio to supported value (default to 3:4 portrait if not provided)
-  const aspectRatioStr = aspectRatio
-    ? mapToSupportedAspectRatio(aspectRatio)
-    : "3:4";
+  // The flag was marked BEFORE generation to prevent concurrent double-use.
+  // If generation now fails for any reason, ROLL IT BACK so a transient API
+  // error never burns a new user's only free try (they'd otherwise retry into
+  // "already used" → paywall on their very first experience).
+  try {
+    // Map aspect ratio to supported value (default to 3:4 portrait if not provided)
+    const aspectRatioStr = aspectRatio
+      ? mapToSupportedAspectRatio(aspectRatio)
+      : "3:4";
 
-  // Perform the actual generation (no credit consumption) - Google Native Format
-  const payload = {
-    contents: [{
-      parts: [
-        { text: buildDescribePrompt(userDescription, targetColor || '', selectedVibes || '', contextTags || '') },
-        {
-          inline_data: {
-            mime_type: 'image/jpeg',
-            data: selfieBase64
+    // Perform the actual generation (no credit consumption) - Google Native Format
+    const payload = {
+      contents: [{
+        parts: [
+          { text: buildDescribePrompt(userDescription, targetColor || '', selectedVibes || '', contextTags || '') },
+          {
+            inline_data: {
+              mime_type: 'image/jpeg',
+              data: selfieBase64
+            }
           }
+        ]
+      }],
+      generationConfig: {
+        responseModalities: ["IMAGE"],
+        imageConfig: {
+          aspectRatio: aspectRatioStr,
+          imageSize: "2K"  // Higher quality than default 1K
         }
-      ]
-    }],
-    generationConfig: {
-      responseModalities: ["IMAGE"],
-      imageConfig: {
-        aspectRatio: aspectRatioStr,
-        imageSize: "2K"  // Higher quality than default 1K
       }
+    };
+
+    const response = await fetch(API_URL, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${laozhangApiKey.value().trim()}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.error('API error:', response.status, errorText);
+      throw new HttpsError('internal', `API request failed: ${response.status}`);
     }
-  };
 
-  const response = await fetch(API_URL, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${laozhangApiKey.value().trim()}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(payload),
-  });
+    const result = await response.json() as ApiResponse;
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    console.error('API error:', response.status, errorText);
-    throw new HttpsError('internal', `API request failed: ${response.status}`);
+    // Extract image from Google Native Format response
+    const imageData = result.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+
+    if (!imageData) {
+      console.error('Could not extract image from response:', JSON.stringify(result).substring(0, 500));
+      throw new HttpsError('internal', 'Could not extract image from API response');
+    }
+
+    console.log(`User ${uid} successfully completed FREE onboarding generation`);
+
+    return { imageBase64: imageData, freeGeneration: true };
+  } catch (error) {
+    // Best-effort rollback: give the free try back on failure.
+    try {
+      await userRef.update({ usedFreeOnboardingGeneration: false });
+      console.log(`Rolled back free onboarding flag for ${uid} after generation failure`);
+    } catch (rollbackError) {
+      console.error(`FAILED to roll back free onboarding flag for ${uid}:`, rollbackError);
+    }
+    throw error;
   }
-
-  const result = await response.json() as ApiResponse;
-
-  // Extract image from Google Native Format response
-  const imageData = result.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-
-  if (!imageData) {
-    console.error('Could not extract image from response:', JSON.stringify(result).substring(0, 500));
-    throw new HttpsError('internal', 'Could not extract image from API response');
-  }
-
-  console.log(`User ${uid} successfully completed FREE onboarding generation`);
-
-  return { imageBase64: imageData, freeGeneration: true };
 });

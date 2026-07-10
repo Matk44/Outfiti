@@ -4,11 +4,10 @@ import '../../providers/theme_provider.dart';
 import '../../services/onboarding_service.dart';
 import '../../navigation/home_navbar.dart';
 import 'onboarding_screen_1.dart';
-import 'onboarding_screen_2.dart';
 import 'onboarding_screen_3.dart';
-// OnboardingScreen4 and OnboardingScreen5 are part of the generation flow
-import 'onboarding_screen_6.dart';
-import 'onboarding_screen_7.dart';
+// OnboardingScreen4/5 (free generation + first reveal) and
+// OnboardingScreen6/7/9 (second try, credit-consuming) are part of the
+// generation flow triggered from OnboardingScreen3 and are not in the PageView.
 import 'onboarding_screen_8.dart';
 
 class OnboardingFlow extends StatefulWidget {
@@ -29,22 +28,27 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
   double _dragCurrentX = 0;
   bool _isDragging = false;
 
-  final List<Widget> _screens = const [
-    OnboardingScreen1(),
-    OnboardingScreen2(),
-    OnboardingScreen3(),
-    // OnboardingScreen4 and OnboardingScreen5 are now part of the generation flow
-    // triggered from OnboardingScreen3 and are not in the PageView
-    OnboardingScreen6(),
-    OnboardingScreen7(),
-    OnboardingScreen8(),
-  ];
+  // Tracks whether screen 3 has a selfie loaded — gates forward swipe.
+  bool _hasScreen3Image = false;
+
+  late List<Widget> _screens;
 
   @override
   void initState() {
     super.initState();
     _currentPage = widget.initialPage;
     _pageController = PageController(initialPage: widget.initialPage);
+    // Mark onboarding as completed immediately when the flow starts,
+    // so users who swipe out won't get stuck without credits on re-open.
+    _onboardingService.completeOnboarding();
+
+    _screens = [
+      const OnboardingScreen1(),
+      OnboardingScreen3(
+        onImageLoaded: () => setState(() => _hasScreen3Image = true),
+      ),
+      const OnboardingScreen8(),
+    ];
   }
 
   @override
@@ -61,6 +65,15 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
         curve: Curves.easeOutBack, // Bounce effect matching home navigation
       );
     }
+  }
+
+  void _showPhotoRequiredHint() {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Add your photo to continue'),
+        duration: Duration(seconds: 2),
+      ),
+    );
   }
 
   void _previousPage() {
@@ -131,31 +144,48 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
               _isDragging = false;
 
               final dragVelocity = details.primaryVelocity ?? 0;
-              const velocityThreshold = 500; // Velocity threshold for page change
+              const velocityThreshold =
+                  500; // Velocity threshold for page change
 
               // Check velocity first for quick swipes
-              // Disable backward navigation starting from screen 6 (index 3)
-              if (dragVelocity > velocityThreshold && _currentPage > 0 && _currentPage < 3) {
+              // Disable backward navigation starting from the paywall (index 2)
+              if (dragVelocity > velocityThreshold &&
+                  _currentPage > 0 &&
+                  _currentPage < 2) {
                 // Swipe right - go to previous page
                 _previousPage();
-              } else if (dragVelocity < -velocityThreshold && _currentPage < _screens.length - 1) {
-                // Swipe left - go to next page
-                _nextPage();
+              } else if (dragVelocity < -velocityThreshold &&
+                  _currentPage < _screens.length - 1) {
+                // Swipe left — block forward from screen 3 until a photo is loaded
+                if (_currentPage == 1 && !_hasScreen3Image) {
+                  _showPhotoRequiredHint();
+                } else {
+                  _nextPage();
+                }
               } else {
                 // Not enough velocity, check drag distance
                 final screenWidth = MediaQuery.of(context).size.width;
                 final dragDiff = _dragCurrentX - _dragStartX;
 
-                if (dragDiff > screenWidth * 0.3 && _currentPage > 0 && _currentPage < 3) {
+                if (dragDiff > screenWidth * 0.3 &&
+                    _currentPage > 0 &&
+                    _currentPage < 2) {
                   _previousPage();
-                } else if (dragDiff < -screenWidth * 0.3 && _currentPage < _screens.length - 1) {
-                  _nextPage();
+                } else if (dragDiff < -screenWidth * 0.3 &&
+                    _currentPage < _screens.length - 1) {
+                  // Block forward from screen 3 until a photo is loaded
+                  if (_currentPage == 1 && !_hasScreen3Image) {
+                    _showPhotoRequiredHint();
+                  } else {
+                    _nextPage();
+                  }
                 }
               }
             },
             child: PageView(
               controller: _pageController,
-              physics: const NeverScrollableScrollPhysics(), // Disable default swipe
+              physics:
+                  const NeverScrollableScrollPhysics(), // Disable default swipe
               onPageChanged: (index) {
                 setState(() {
                   _currentPage = index;
@@ -191,44 +221,17 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
             ),
           ),
 
-          // Floating navigation buttons at bottom (hidden on screens 2, 3, 6, 7, and 8 - profile setup, describe feature, video screen, badge screen, and paywall screen)
-          if (_currentPage != 1 && _currentPage != 2 && _currentPage != 3 && _currentPage != 4 && _currentPage != 5)
+          // Floating navigation buttons at bottom (only shown on screen 1 —
+          // hidden on picker/paywall screens which provide their own CTAs)
+          if (_currentPage == 0)
             Positioned(
               bottom: MediaQuery.of(context).padding.bottom + 24,
               left: 24,
               right: 24,
               child: Row(
                 children: [
-                  // Back button (hidden on first page and from screen 6 onwards)
-                  if (!isFirstPage && _currentPage < 3)
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: _previousPage,
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size.fromHeight(56),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                          side: BorderSide(
-                            color: Colors.white.withValues(alpha: 0.5),
-                          ),
-                          backgroundColor: Colors.black.withValues(alpha: 0.3),
-                        ),
-                        child: const Text(
-                          'Back',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-
-                  if (!isFirstPage && _currentPage < 3) const SizedBox(width: 12),
-
                   // Next/Try it Now/Get Started button
                   Expanded(
-                    flex: isFirstPage ? 1 : 1,
                     child: FilledButton(
                       onPressed: _isCompleting
                           ? null
@@ -250,9 +253,13 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
                               ),
                             )
                           : Text(
-                              isLastPage ? 'Get Started' : (isFirstPage ? 'Try it now' : 'Next'),
+                              isLastPage
+                                  ? 'Get Started'
+                                  : (isFirstPage ? 'Try it now' : 'Next'),
                               style: TextStyle(
-                                color: ThemeData.estimateBrightnessForColor(themeProvider.accentColor) == Brightness.light
+                                color: ThemeData.estimateBrightnessForColor(
+                                            themeProvider.accentColor) ==
+                                        Brightness.light
                                     ? Colors.black
                                     : Colors.white,
                                 fontWeight: FontWeight.w600,

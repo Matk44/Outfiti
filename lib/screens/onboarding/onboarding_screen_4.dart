@@ -147,8 +147,13 @@ class _OnboardingScreen4State extends State<OnboardingScreen4> {
     }
   }
 
-  void _showInsufficientCreditsDialog(int currentCredits) {
-    PaywallModal.show(context);
+  Future<void> _showInsufficientCreditsDialog(int currentCredits) async {
+    await PaywallModal.show(context);
+    // Whatever they chose on the paywall, don't strand them on this frozen
+    // processing screen — return to the picker (Screen 3).
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
   }
 
   void _showErrorDialog(String message) {

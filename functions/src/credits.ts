@@ -28,6 +28,8 @@ import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
+import { resolveTierForCountry } from './tiers';
+import { webhookGrantsEnabledSafe } from './config-flags';
 
 // Initialize Firebase Admin if not already initialized
 if (!admin.apps.length) {
@@ -55,6 +57,13 @@ interface UserCredits {
   maxCredits: number;
   lastMonthlyGrant: admin.firestore.Timestamp;
   createdAt: admin.firestore.Timestamp;
+  // Country-tier fields (absent for existing/legacy users, which safely means
+  // "Tier A / generous" everywhere they're read). See tiers.ts.
+  freeMonthlyCredits?: number;
+  tier?: string;
+  freeOnboardingAllowed?: boolean;
+  blocked?: boolean;
+  country?: string | null;
 }
 
 interface PlanConfig {
@@ -68,8 +77,8 @@ interface PlanConfig {
 
 const PLAN_CONFIG: Record<PlanType, PlanConfig> = {
   free: {
-    monthlyCredits: 2,  // Reduced from 5 to drive conversions
-    maxCredits: 2,      // Free credits do NOT accumulate
+    monthlyCredits: 1,  // 1 free credit / 30 days (was 2) — cuts API cost
+    maxCredits: 1,      // Free credits do NOT accumulate (cap 1)
   },
   monthly_pro: {
     monthlyCredits: 50,
@@ -179,7 +188,7 @@ async function verifyOneTimePurchase(
 export const initializeUserCredits = onCall(
   {
     memory: '256MiB',
-    consumeAppCheckToken: true,
+    enforceAppCheck: true,
   },
   async (request) => {
     // SECURITY: Require authentication
@@ -193,13 +202,20 @@ export const initializeUserCredits = onCall(
     const uid = request.auth.uid;
     const userRef = db.collection('users').doc(uid);
 
+    // Resolve the region tier BEFORE the transaction (reads a different doc,
+    // config/tiers, and fails open to Tier A). `country` is a hint from the
+    // client device locale; an absent value safely yields Tier A.
+    const { country } = (request.data ?? {}) as { country?: string };
+    const policy = await resolveTierForCountry(country);
+
     try {
       const result = await db.runTransaction(async (transaction) => {
         const userDoc = await transaction.get(userRef);
         const userData = userDoc.exists ? userDoc.data() : null;
 
         // Check if credits are already initialized
-        // This prevents malicious users from resetting their credits
+        // This prevents malicious users from resetting their credits, and keeps
+        // EXISTING users untouched (they already have credits + plan, no tier).
         if (userData?.credits !== undefined && userData?.plan !== undefined) {
           console.log(`Credits already initialized for user: ${uid}`);
           return {
@@ -207,17 +223,24 @@ export const initializeUserCredits = onCall(
             credits: userData.credits,
             maxCredits: userData.maxCredits,
             plan: userData.plan,
+            tier: userData.tier,
+            freeOnboardingAllowed: userData.freeOnboardingAllowed,
+            blocked: userData.blocked === true,
           };
         }
 
-        // Initialize with free plan defaults
+        // First-time initialization: apply the region tier.
         const now = admin.firestore.Timestamp.now();
-        const config = getPlanConfig('free');
 
-        const creditData: Partial<UserCredits> = {
+        const creditData: Record<string, unknown> = {
           plan: 'free',
-          credits: config.monthlyCredits,
-          maxCredits: config.maxCredits,
+          credits: policy.initialCredits,
+          maxCredits: policy.maxCredits,
+          freeMonthlyCredits: policy.freeMonthlyCredits,
+          tier: policy.tier,
+          freeOnboardingAllowed: policy.freeOnboardingAllowed,
+          blocked: policy.blocked,
+          country: (country ?? '').trim().toUpperCase() || null,
           lastMonthlyGrant: now,
           createdAt: userData?.createdAt || now,
         };
@@ -225,12 +248,15 @@ export const initializeUserCredits = onCall(
         // Use set with merge to preserve existing profile fields
         transaction.set(userRef, creditData, { merge: true });
 
-        console.log(`Credits initialized for user: ${uid}`);
+        console.log(`Credits initialized for user ${uid}: tier=${policy.tier}, credits=${policy.initialCredits}`);
         return {
           alreadyInitialized: false,
-          credits: config.monthlyCredits,
-          maxCredits: config.maxCredits,
+          credits: policy.initialCredits,
+          maxCredits: policy.maxCredits,
           plan: 'free',
+          tier: policy.tier,
+          freeOnboardingAllowed: policy.freeOnboardingAllowed,
+          blocked: policy.blocked,
         };
       });
 
@@ -330,11 +356,27 @@ export const grantMonthlyCredits = onSchedule(
           const config = getPlanConfig(userData.plan);
           const currentCredits = userData.credits ?? 0;
 
-          // Only grant credits if user is below their max
-          // This preserves purchased credits that exceed the plan's maxCredits
-          if (currentCredits < config.maxCredits) {
+          // Per-region recurring free grant. Existing users have no
+          // freeMonthlyCredits field, so `?? config.monthlyCredits` keeps them
+          // at the standard free allowance. New Tier B/C users have 0 and get
+          // nothing.
+          const recurringFreeCredits =
+            (userData.freeMonthlyCredits as number | undefined) ?? config.monthlyCredits;
+
+          // Cap at the plan's max (free = 1). This NEVER reduces a balance:
+          // the `currentCredits < config.maxCredits` guard means anyone already
+          // at or above the cap (e.g. a free user still holding purchased
+          // credits, or a legacy 2-credit balance) is left untouched — they
+          // simply stop accruing more. Only users below the cap get topped up.
+          if (recurringFreeCredits <= 0) {
+            // Nothing to grant for regions with no recurring free allowance.
+            // Just advance the timer so we don't reprocess this user every day.
+            batch.update(doc.ref, {
+              lastMonthlyGrant: admin.firestore.Timestamp.now(),
+            });
+          } else if (currentCredits < config.maxCredits) {
             const newCredits = Math.min(
-              currentCredits + config.monthlyCredits,
+              currentCredits + recurringFreeCredits,
               config.maxCredits
             );
 
@@ -404,7 +446,7 @@ export const consumeCredit = onCall(
   {
     // No secrets needed for this function
     memory: '256MiB',
-    consumeAppCheckToken: true,
+    enforceAppCheck: true,
   },
   async (request) => {
     // SECURITY: Require authentication
@@ -511,7 +553,7 @@ export const consumeCredit = onCall(
 export const setUserPlan = onCall(
   {
     memory: '256MiB',
-    consumeAppCheckToken: true,
+    enforceAppCheck: true,
   },
   async (request) => {
     // SECURITY: Require authentication
@@ -548,18 +590,14 @@ export const setUserPlan = onCall(
           );
         }
 
-        const userData = userDoc.data() as Partial<UserCredits>;
-        const currentCredits = userData.credits ?? 0;
-
-        // Update plan and maxCredits
-        // Credits remain unchanged (governed by monthly grant)
-        // However, if current credits exceed new maxCredits, cap them
-        const newCredits = Math.min(currentCredits, config.maxCredits);
-
+        // Update plan and maxCredits only. Credits are intentionally preserved
+        // and NEVER reduced here — purchased credits must survive a plan change
+        // (e.g. a free user still holding a 15-pack). Future free monthly grants
+        // are already capped by grantMonthlyCredits, so there's no accumulation
+        // risk from leaving the balance as-is.
         transaction.update(userRef, {
           plan: plan as PlanType,
           maxCredits: config.maxCredits,
-          credits: newCredits, // Cap if needed, but don't auto-fill
         });
       });
 
@@ -596,7 +634,7 @@ export const setUserPlan = onCall(
 export const getUserCredits = onCall(
   {
     memory: '256MiB',
-    consumeAppCheckToken: true,
+    enforceAppCheck: true,
   },
   async (request) => {
     // SECURITY: Require authentication
@@ -673,7 +711,7 @@ export const handleCreditTopUp = onCall(
   {
     memory: '256MiB',
     secrets: [REVENUECAT_API_KEY],
-    consumeAppCheckToken: true,
+    enforceAppCheck: true,
   },
   async (request) => {
     // SECURITY: Require authentication
@@ -704,6 +742,14 @@ export const handleCreditTopUp = onCall(
         'invalid-argument',
         'Transaction ID is required for purchase verification'
       );
+    }
+
+    // CUTOVER: defer to the webhook when it's live so this (possibly legacy-app)
+    // callable never double-grants. Webhook grants the pack server-side.
+    // Fail-open on flag-read errors: the user already paid, so never error here.
+    if (await webhookGrantsEnabledSafe()) {
+      console.log(`handleCreditTopUp deferred to webhook for ${uid}, txn: ${transactionId}`);
+      return { success: true, creditsAdded: 15, deferredToWebhook: true };
     }
 
     console.log(`Processing top-up for user ${uid}, transaction: ${transactionId}`);
@@ -817,7 +863,7 @@ export const handleCreditTopUp5Pack = onCall(
   {
     memory: '256MiB',
     secrets: [REVENUECAT_API_KEY],
-    consumeAppCheckToken: true,
+    enforceAppCheck: true,
   },
   async (request) => {
     // SECURITY: Require authentication
@@ -848,6 +894,14 @@ export const handleCreditTopUp5Pack = onCall(
         'invalid-argument',
         'Transaction ID is required for purchase verification'
       );
+    }
+
+    // CUTOVER: defer to the webhook when it's live so this (possibly legacy-app)
+    // callable never double-grants. Webhook grants the pack server-side.
+    // Fail-open on flag-read errors: the user already paid, so never error here.
+    if (await webhookGrantsEnabledSafe()) {
+      console.log(`handleCreditTopUp5Pack deferred to webhook for ${uid}, txn: ${transactionId}`);
+      return { success: true, creditsAdded: 5, deferredToWebhook: true };
     }
 
     console.log(`Processing 5-pack top-up for user ${uid}, transaction: ${transactionId}`);

@@ -19,6 +19,7 @@
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
+import { webhookGrantsEnabledSafe } from './config-flags';
 
 // Initialize Firebase Admin if not already initialized
 if (!admin.apps.length) {
@@ -218,7 +219,7 @@ export const handlePurchaseSuccess = onCall(
   {
     secrets: [REVENUECAT_API_KEY],
     memory: '256MiB',
-    consumeAppCheckToken: true,
+    enforceAppCheck: true,
   },
   async (request) => {
     // SECURITY: Require authentication
@@ -243,6 +244,15 @@ export const handlePurchaseSuccess = onCall(
         'invalid-argument',
         `Invalid product ID: ${productId}`
       );
+    }
+
+    // CUTOVER: once the webhook is live it is the sole granter. Defer to it so
+    // this (possibly legacy-app) callable never double-grants. Returns success
+    // without touching Firestore; the webhook sets plan + credits server-side.
+    // Fail-open on flag-read errors: the user already paid, so never error here.
+    if (await webhookGrantsEnabledSafe()) {
+      console.log(`handlePurchaseSuccess deferred to webhook for ${uid}: ${productId}`);
+      return { success: true, plan, creditsGranted: 0, deferredToWebhook: true };
     }
 
     console.log(`Processing purchase for user ${uid}: ${productId}`);
@@ -353,7 +363,7 @@ export const handleRestorePurchase = onCall(
   {
     secrets: [REVENUECAT_API_KEY],
     memory: '256MiB',
-    consumeAppCheckToken: true,
+    enforceAppCheck: true,
   },
   async (request) => {
     // SECURITY: Require authentication

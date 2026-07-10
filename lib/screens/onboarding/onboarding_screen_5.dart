@@ -2,10 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:gal/gal.dart';
+import 'package:in_app_review/in_app_review.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../providers/gallery_refresh_notifier.dart';
+import '../../services/credit_service.dart';
 import '../ai_try_on_screen.dart'; // Import for BeforeAfterSlider
-import 'onboarding_flow.dart';
+import 'onboarding_screen_6.dart';
 
 /// Onboarding Screen 5 - Result display with before/after slider
 /// Shows the generated outfit with save and continue options
@@ -50,6 +53,40 @@ class _OnboardingScreen5State extends State<OnboardingScreen5>
 
     // Trigger reveal animation
     _revealController.forward();
+
+    // Ask Tier B/C users for a review here, at their first (and only) wow
+    // moment. They start with 0 credits, so they hit the paywall on Screen 7
+    // and never reach the Screen 9 review prompt. Tier A still has a credit
+    // for the second generation, so we defer to Screen 9 for them.
+    // Delayed so the result lands before the native prompt appears.
+    Future.delayed(const Duration(milliseconds: 1800), () {
+      if (mounted) _maybeRequestReviewAtFirstWow();
+    });
+  }
+
+  /// Requests the native review prompt for users who will NOT reach Screen 9
+  /// (Tier B/C, i.e. no credit left for a second onboarding generation).
+  /// Shares the once-per-lifetime `review_requested` flag with Screen 9, so a
+  /// user is never asked twice.
+  Future<void> _maybeRequestReviewAtFirstWow() async {
+    try {
+      final credits = await CreditService().getCredits();
+      if (!mounted) return;
+      // Tier A (has a credit for the 2nd generation) is handled on Screen 9.
+      if (credits.credits >= 1) return;
+
+      final prefs = await SharedPreferences.getInstance();
+      final alreadyRequested = prefs.getBool('review_requested') ?? false;
+      if (alreadyRequested) return;
+
+      final inAppReview = InAppReview.instance;
+      if (!await inAppReview.isAvailable()) return;
+
+      await inAppReview.requestReview();
+      await prefs.setBool('review_requested', true);
+    } catch (e) {
+      debugPrint('Screen5 review request failed: $e');
+    }
   }
 
   @override
@@ -91,14 +128,13 @@ class _OnboardingScreen5State extends State<OnboardingScreen5>
     }
   }
 
-  // Navigate back to onboarding flow at screen 6 (page index 3)
+  // Navigate to the second style picker, passing the selfie so no re-upload needed.
   void _continueToNextScreen() {
-    // Remove all routes and return to OnboardingFlow starting at screen 6
-    Navigator.of(context).pushAndRemoveUntil(
+    if (!mounted) return;
+    Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (context) => const OnboardingFlow(initialPage: 3),
+        builder: (context) => OnboardingScreen6(userImage: widget.userImage),
       ),
-      (route) => false,
     );
   }
 
@@ -132,7 +168,7 @@ class _OnboardingScreen5State extends State<OnboardingScreen5>
                         ),
                         const SizedBox(height: 12),
                         Text(
-                          'Same face. New hair. No filters.',
+                          'Same you. New outfit. No filters.',
                           style: TextStyle(
                             fontSize: 16,
                             fontWeight: FontWeight.w400,
@@ -294,9 +330,11 @@ class _OnboardingScreen5State extends State<OnboardingScreen5>
                       child: const Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
+                          Icon(Icons.auto_awesome, size: 16),
+                          SizedBox(width: 8),
                           Flexible(
                             child: Text(
-                              'EXPLORE MORE',
+                              'TRY ANOTHER STYLE',
                               style: TextStyle(
                                 fontSize: 12,
                                 letterSpacing: 2,

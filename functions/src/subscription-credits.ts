@@ -258,8 +258,8 @@ async function handleExpiredSubscription(
   // Downgrade user to free plan
   await db.collection('users').doc(uid).update({
     plan: 'free',
-    maxCredits: 2, // Match PLAN_CONFIG.free
-    // Note: We don't reduce current credits, they'll be capped on next use
+    maxCredits: 1, // Match PLAN_CONFIG.free
+    // Note: We don't reduce current credits — purchased credits are preserved.
   });
 
   console.log(`Subscription expired for ${uid}, downgraded to free plan`);

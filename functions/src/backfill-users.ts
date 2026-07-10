@@ -35,6 +35,7 @@ export const backfillMissingUsers = onCall(
   {
     memory: '512MiB',
     timeoutSeconds: 540,  // 9 minutes max
+    enforceAppCheck: true,
   },
   async (request) => {
     // Log who triggered this (for audit)

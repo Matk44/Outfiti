@@ -12,16 +12,24 @@ import 'package:http/http.dart' as http;
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import '../providers/gallery_refresh_notifier.dart';
+import '../data/outfit_catalog.dart';
+import '../models/outfit_data.dart';
 import '../services/outfit_service.dart';
 import '../services/credit_service.dart';
 import '../services/user_profile_service.dart';
 import '../services/review_prompt_service.dart';
+import '../widgets/outfit_style_island.dart';
 import '../widgets/paywall_modal.dart';
 import '../widgets/credit_topup_modal.dart';
 import 'ai_try_on_screen.dart'; // Import for OutfitStyleData and widgets
 
-/// Describe screen - Users describe what they're dressing for
-/// AI will generate outfit recommendations based on description and style direction
+/// Two selection paths for the outfit picker.
+/// `styles` shows the category pills + outfit tile grid (with inline shuffle).
+/// `custom` shows the free-text description field with optional vibes.
+enum _PickerMode { styles, custom }
+
+/// Describe screen - Users pick a look from the catalog (default) or
+/// describe what they're dressing for in their own words.
 class DescribeScreen extends StatefulWidget {
   const DescribeScreen({super.key});
 
@@ -35,6 +43,8 @@ class _DescribeScreenState extends State<DescribeScreen>
   Uint8List? _userImage;
   Uint8List? _resultImage;
   OutfitStyleData? _selectedStyleData;
+  OutfitData? _selectedOutfit;
+  _PickerMode _mode = _PickerMode.styles;
   String _description = '';
   double _sliderPosition = 0.75; // Start at 3/4 to tease the reveal
   bool _isGenerating = false;
@@ -225,7 +235,9 @@ class _DescribeScreenState extends State<DescribeScreen>
 
   bool get _canGenerate =>
       _userImage != null &&
-          _description.trim().isNotEmpty;
+      (_mode == _PickerMode.styles
+          ? _selectedOutfit != null
+          : _description.trim().isNotEmpty);
 
   @override
   void initState() {
@@ -240,6 +252,13 @@ class _DescribeScreenState extends State<DescribeScreen>
     _fadeAnimation = Tween<double>(begin: 0.0, end: 1.0).animate(
       CurvedAnimation(parent: _revealController, curve: Curves.easeOut),
     );
+
+    // Pre-select the first Trending outfit so the Generate button can activate
+    // as soon as the user adds a photo — one less tap.
+    final trending = outfitCatalog['Trending'];
+    if (trending != null && trending.isNotEmpty) {
+      _selectedOutfit = trending.first;
+    }
 
     // Listen to text changes
     _descriptionController.addListener(() {
@@ -417,7 +436,7 @@ class _DescribeScreenState extends State<DescribeScreen>
     }
   }
 
-  Future<void> _generateHairstyle() async {
+  Future<void> _generateOutfit() async {
     if (!_canGenerate) return;
 
     // Check credits BEFORE attempting generation
@@ -450,28 +469,41 @@ class _DescribeScreenState extends State<DescribeScreen>
       _isGenerating = true;
     });
 
-    // Determine which color description to use
-    final targetColor = _isCustomColorSelected
-        ? _customColorDescription
-        : (_selectedStyleData?.description ?? '');
+    // Styles mode: the tile's outfit brief IS the description; no extra
+    // vibes/direction so nothing conflicts with the curated prompt.
+    // Custom mode: user's typed text plus optional style-direction vibes.
+    final isStylesMode = _mode == _PickerMode.styles;
+    final outfitDescription =
+        isStylesMode ? _selectedOutfit!.prompt : _description.trim();
 
-    // Get selected style name as vibes (if any)
-    final selectedVibes = _isCustomColorSelected
+    // Determine which color description to use (custom mode only)
+    final targetColor = isStylesMode
+        ? ''
+        : _isCustomColorSelected
+            ? _customColorDescription
+            : (_selectedStyleData?.description ?? '');
+
+    // Get selected style name as vibes (custom mode only)
+    final selectedVibes = isStylesMode || _isCustomColorSelected
         ? ''
         : (_selectedStyleData?.name ?? '');
 
-    // TODO: Add contextTags from UI inputs
-    final contextTags = '';
+    const contextTags = '';
 
     try {
       final result = await _describeService.generateFromDescription(
         selfieImage: _userImage!,
-        userDescription: _description.trim(),
+        userDescription: outfitDescription,
         targetColor: targetColor,
         selectedVibes: selectedVibes,
         contextTags: contextTags,
         aspectRatio: _imageAspectRatio,
       );
+
+      // Fire-and-forget usage stats — powers the weekly "Most Tried" drop.
+      if (isStylesMode && _selectedOutfit != null) {
+        _trackStyleUsage(_selectedOutfit!);
+      }
 
       if (mounted) {
         setState(() {
@@ -549,6 +581,29 @@ class _DescribeScreenState extends State<DescribeScreen>
           ),
         );
       }
+    }
+  }
+
+  /// Increments the per-outfit usage counter in Firestore. Low-stakes
+  /// analytics (never blocks generation) — the seed-most-tried script reads
+  /// these to build the weekly "🔥 Most Tried" featured collection.
+  Future<void> _trackStyleUsage(OutfitData style) async {
+    try {
+      final slug = style.name
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+          .replaceAll(RegExp(r'^-+|-+$'), '');
+      if (slug.isEmpty) return;
+      await FirebaseFirestore.instance.collection('style_stats').doc(slug).set({
+        'name': style.name,
+        'category': style.category,
+        'prompt': style.prompt,
+        'previewImage': style.previewImage,
+        'total': FieldValue.increment(1),
+        'lastUsedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    } catch (e) {
+      debugPrint('Style usage tracking failed: $e');
     }
   }
 
@@ -821,7 +876,7 @@ class _DescribeScreenState extends State<DescribeScreen>
     );
   }
 
-  // Upload view with description input and color selector
+  // Upload view: photo, mode selector, then tile picker or free-text input.
   Widget _buildUploadView(
       ThemeData theme, ColorScheme colorScheme) {
     return Padding(
@@ -831,26 +886,247 @@ class _DescribeScreenState extends State<DescribeScreen>
         children: [
           const SizedBox(height: 8),
 
-          // Preview Card - takes available space
-          Expanded(
-            flex: 5,
-            child: _buildPreviewCard(colorScheme),
-          ),
+          // Photo: full placeholder when empty, compact avatar when uploaded.
+          // Empty state uses Expanded so it flexes with available space; once
+          // uploaded, the compact row frees space for the pickers below.
+          if (_userImage == null)
+            Expanded(child: _buildPreviewCard(colorScheme))
+          else
+            _buildCompactPhoto(colorScheme),
 
           const SizedBox(height: 12),
 
-          // Description Input - compact
-          _buildDescriptionInput(theme, colorScheme),
+          // Mode selector: Styles (catalog tiles) vs Custom (free text)
+          _buildModeSelector(theme, colorScheme),
 
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
 
-          // Hair Color Selector with inline Generate button
-          _buildColorSelectorWithAction(theme, colorScheme),
+          // Body swaps based on mode. In styles mode the island is a single
+          // row while the photo placeholder is the hero; once a photo is in,
+          // the compact avatar frees the screen and the island expands into
+          // a full multi-row grid of the active category.
+          if (_mode == _PickerMode.styles) ...[
+            if (_userImage == null)
+              OutfitStyleIsland(
+                selectedStyle: _selectedOutfit,
+                onStyleSelected: (style) {
+                  setState(() {
+                    _selectedOutfit = style;
+                  });
+                },
+              )
+            else
+              Expanded(
+                child: OutfitStyleIsland(
+                  expandGrid: true,
+                  selectedStyle: _selectedOutfit,
+                  onStyleSelected: (style) {
+                    setState(() {
+                      _selectedOutfit = style;
+                    });
+                  },
+                ),
+              ),
+            const SizedBox(height: 12),
+            _buildStylesActionBar(theme, colorScheme),
+          ] else ...[
+            _buildDescriptionInput(theme, colorScheme),
+            const SizedBox(height: 12),
+            // Style-direction vibes with inline Generate button: single row
+            // while the photo placeholder is the hero; full grid of every
+            // direction once a photo is in (same pattern as Styles mode).
+            if (_userImage == null)
+              _buildColorSelectorWithAction(theme, colorScheme)
+            else
+              Expanded(
+                child: _buildStyleDirectionGrid(theme, colorScheme),
+              ),
+          ],
 
           const SizedBox(height: 12),
         ],
       ),
     );
+  }
+
+  // Mode selector — two segments swap the picker body below.
+  Widget _buildModeSelector(ThemeData theme, ColorScheme colorScheme) {
+    return SizedBox(
+      width: double.infinity,
+      child: SegmentedButton<_PickerMode>(
+        segments: const [
+          ButtonSegment(
+            value: _PickerMode.styles,
+            label: Text('Styles'),
+            icon: Icon(Icons.style_outlined, size: 16),
+          ),
+          ButtonSegment(
+            value: _PickerMode.custom,
+            label: Text('Custom'),
+            icon: Icon(Icons.edit_outlined, size: 16),
+          ),
+        ],
+        selected: {_mode},
+        showSelectedIcon: false,
+        onSelectionChanged: (selection) {
+          HapticFeedback.lightImpact();
+          setState(() {
+            _mode = selection.first;
+            if (_mode == _PickerMode.custom) {
+              _selectedOutfit = null;
+            } else {
+              _descriptionController.clear();
+              _description = '';
+              final trending = outfitCatalog['Trending'];
+              if (trending != null && trending.isNotEmpty) {
+                _selectedOutfit = trending.first;
+              }
+            }
+          });
+        },
+        style: ButtonStyle(
+          visualDensity: VisualDensity.compact,
+          textStyle: WidgetStateProperty.all(
+            const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+          ),
+          backgroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return colorScheme.secondary;
+            }
+            return colorScheme.surfaceContainerHighest;
+          }),
+          foregroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return colorScheme.onSecondary;
+            }
+            return colorScheme.onSurfaceVariant;
+          }),
+          side: WidgetStateProperty.all(
+            BorderSide(color: colorScheme.outline.withValues(alpha: 0.2)),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Bottom action bar for Styles mode — selected look name + Generate button.
+  Widget _buildStylesActionBar(ThemeData theme, ColorScheme colorScheme) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Flexible(
+          child: Text(
+            _selectedOutfit != null
+                ? _selectedOutfit!.name
+                : 'Pick a look above',
+            style: theme.textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w600,
+              color: _selectedOutfit != null
+                  ? colorScheme.secondary
+                  : colorScheme.onSurfaceVariant,
+              fontSize: 13,
+            ),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        const SizedBox(width: 12),
+        _buildGenerateButton(colorScheme),
+      ],
+    );
+  }
+
+  // Compact circular photo shown once a selfie is loaded, with Change button.
+  Widget _buildCompactPhoto(ColorScheme colorScheme) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Stack(
+            alignment: Alignment.center,
+            children: [
+              Container(
+                width: 120,
+                height: 120,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: colorScheme.secondary.withValues(alpha: 0.4),
+                    width: 2,
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: colorScheme.secondary.withValues(alpha: 0.2),
+                      blurRadius: 16,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: ClipOval(
+                  child: Image.memory(
+                    _userImage!,
+                    fit: BoxFit.cover,
+                    width: 120,
+                    height: 120,
+                  ),
+                ),
+              ),
+              if (_isGenerating)
+                Container(
+                  width: 120,
+                  height: 120,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: Colors.black.withValues(alpha: 0.5),
+                  ),
+                  child: Center(
+                    child: CircularProgressIndicator(
+                      color: colorScheme.secondary,
+                      strokeWidth: 3,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(width: 16),
+          if (!_isGenerating)
+            OutlinedButton.icon(
+              onPressed: _pickImage,
+              icon: Icon(
+                Icons.photo_camera_outlined,
+                size: 16,
+                color: colorScheme.secondary,
+              ),
+              label: Text(
+                'Change',
+                style: TextStyle(
+                  color: colorScheme.secondary,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13,
+                ),
+              ),
+              style: OutlinedButton.styleFrom(
+                side: BorderSide(
+                  color: colorScheme.secondary.withValues(alpha: 0.5),
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 10,
+                ),
+              ),
+            ),
+        ],
+      ),
+    ).animate().fadeIn(duration: 300.ms).scale(
+          begin: const Offset(0.9, 0.9),
+          end: const Offset(1.0, 1.0),
+          duration: 300.ms,
+          curve: Curves.easeOut,
+        );
   }
 
   // Result view with before/after slider
@@ -1048,6 +1324,80 @@ class _DescribeScreenState extends State<DescribeScreen>
     );
   }
 
+  /// Grid variant of the style-direction selector, used once a photo is
+  /// uploaded so every direction is visible at once. Header row (title +
+  /// Generate) stays fixed; tiles stagger in below (mirrors the Styles-mode
+  /// catalog grid).
+  Widget _buildStyleDirectionGrid(ThemeData theme, ColorScheme colorScheme) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              'Style Direction (Optional)',
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+                color: colorScheme.onSurface,
+                fontSize: 13,
+              ),
+            ),
+            _buildGenerateButton(colorScheme),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Expanded(
+          child: GridView.builder(
+            padding: const EdgeInsets.only(top: 2, bottom: 4),
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 4,
+              crossAxisSpacing: 10,
+              mainAxisSpacing: 10,
+              childAspectRatio: 0.65,
+            ),
+            itemCount: _outfitStyles.length + 1, // +1 for custom option
+            itemBuilder: (context, index) {
+              final Widget tile;
+              if (index == 0) {
+                tile = _CustomColorOption(
+                  isSelected: _isCustomColorSelected,
+                  customDescription: _customColorDescription,
+                  onTap: _showCustomColorDialog,
+                  compact: false,
+                );
+              } else {
+                final styleData = _outfitStyles[index - 1];
+                final isSelected =
+                    _selectedStyleData == styleData && !_isCustomColorSelected;
+                tile = OutfitStyleOption(
+                  data: styleData,
+                  isSelected: isSelected,
+                  onTap: () => _selectColor(styleData),
+                  compact: false,
+                );
+              }
+              return tile
+                  .animate(key: ValueKey('direction-$index'))
+                  .fadeIn(
+                    duration: 240.ms,
+                    delay: (index * 22).ms,
+                    curve: Curves.easeOut,
+                  )
+                  .scale(
+                    begin: const Offset(0.92, 0.92),
+                    end: const Offset(1.0, 1.0),
+                    duration: 240.ms,
+                    delay: (index * 22).ms,
+                    curve: Curves.easeOut,
+                  );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildDescriptionInput(
       ThemeData theme, ColorScheme colorScheme) {
     return Column(
@@ -1217,7 +1567,7 @@ class _DescribeScreenState extends State<DescribeScreen>
           opacity: _canGenerate ? 1.0 : 0.4,
           duration: const Duration(milliseconds: 200),
           child: GestureDetector(
-            onTap: _canGenerate && !_isGenerating ? _generateHairstyle : null,
+            onTap: _canGenerate && !_isGenerating ? _generateOutfit : null,
             child: Container(
               padding: const EdgeInsets.symmetric(
                   horizontal: 16, vertical: 8),

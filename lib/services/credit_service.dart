@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/foundation.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
@@ -326,7 +328,17 @@ class CreditService {
     try {
       final callable = _functions.httpsCallable('initializeUserCredits');
 
-      final result = await callable.call<Map<String, dynamic>>(null);
+      // Send the device's country as a hint for the region tier. If the locale
+      // has no country code we send nothing, and the backend treats an absent
+      // country as the most generous tier (legacy-safe). Only ever a positive
+      // signal narrows the tier.
+      final payload = <String, dynamic>{};
+      final countryCode = ui.PlatformDispatcher.instance.locale.countryCode;
+      if (countryCode != null && countryCode.isNotEmpty) {
+        payload['country'] = countryCode.toUpperCase();
+      }
+
+      final result = await callable.call<Map<String, dynamic>>(payload);
 
       final data = result.data;
       final success = data['success'] as bool? ?? false;

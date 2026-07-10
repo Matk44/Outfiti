@@ -38,7 +38,7 @@ class CustomAnimatedBottomNav extends StatelessWidget {
                     : themeProvider.textPrimaryColor)
                 : themeProvider.textSecondaryColor,
           ),
-          // Wardrobe
+          // Use My Clothes
           Icon(
             Icons.checkroom,
             size: 30,

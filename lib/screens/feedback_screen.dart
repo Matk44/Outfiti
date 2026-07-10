@@ -33,7 +33,7 @@ class _FeedbackScreenState extends State<FeedbackScreen> {
 
     try {
       final response = await http.post(
-        Uri.parse('https://formspree.io/f/xzdzelnv'),
+        Uri.parse('https://formspree.io/f/xykkedod'),
         headers: {
           'Content-Type': 'application/json',
           'Accept': 'application/json',
