@@ -10,6 +10,28 @@ class UserProfileService {
   final FirebaseStorage _storage = FirebaseStorage.instance;
   final FirebaseAuth _auth = FirebaseAuth.instance;
 
+  /// Google account avatars are small headshots and are not suitable input for
+  /// full-body outfit generation. Keep them out of every profile-photo surface,
+  /// including records created by older app versions.
+  static bool isDefaultGoogleProfileImageUrl(Object? value) {
+    if (value is! String || value.trim().isEmpty) return false;
+
+    final host = Uri.tryParse(value.trim())?.host.toLowerCase() ?? '';
+    return host == 'googleusercontent.com' ||
+        host.endsWith('.googleusercontent.com') ||
+        host == 'ggpht.com' ||
+        host.endsWith('.ggpht.com');
+  }
+
+  /// Returns a profile image URL only when it is suitable for use in the app.
+  static String usableProfileImageUrl(Object? value) {
+    if (value is! String) return '';
+
+    final url = value.trim();
+    if (url.isEmpty || isDefaultGoogleProfileImageUrl(url)) return '';
+    return url;
+  }
+
   /// Get current user's profile document
   DocumentReference<Map<String, dynamic>> get currentUserDoc {
     final userId = _auth.currentUser?.uid;
@@ -56,12 +78,20 @@ class UserProfileService {
       // - Safe if called from multiple devices simultaneously
       await _firestore.runTransaction((transaction) async {
         final docSnapshot = await transaction.get(userDoc);
+        final existingProfileImageUrl = usableProfileImageUrl(
+          docSnapshot.data()?['profileImageUrl'],
+        );
+        final authProfileImageUrl = usableProfileImageUrl(
+          photoURL ?? user.photoURL,
+        );
 
         final data = <String, dynamic>{
           'uid': user.uid,
           'email': email ?? user.email ?? '',
           'displayName': displayName ?? user.displayName ?? '',
-          'profileImageUrl': photoURL ?? user.photoURL ?? '',
+          'profileImageUrl': existingProfileImageUrl.isNotEmpty
+              ? existingProfileImageUrl
+              : authProfileImageUrl,
           'selectedTheme': 'Divine Gold',
           'os': os,
           'lastLoginTime': FieldValue.serverTimestamp(),

@@ -281,7 +281,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
             builder: (context, snapshot) {
               final profileData = snapshot.data?.data();
               final displayName = profileData?['displayName'] ?? '';
-              final profileImageUrl = profileData?['profileImageUrl'] ?? '';
+              final profileImageUrl = UserProfileService.usableProfileImageUrl(
+                profileData?['profileImageUrl'],
+              );
               final scale = (profileData?['profileImageScale'] as num?)?.toDouble() ?? 1.0;
               final offsetX = (profileData?['profileImageOffsetX'] as num?)?.toDouble() ?? 0.0;
               final offsetY = (profileData?['profileImageOffsetY'] as num?)?.toDouble() ?? 0.0;

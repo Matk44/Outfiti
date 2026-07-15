@@ -28,7 +28,7 @@ service cloud.firestore {
     // Functions (Admin SDK) may ever write these.
     function isValidUserProfile() {
       let data = request.resource.data;
-      let serverOnlyFields = ['credits', 'maxCredits', 'plan', 'lastMonthlyGrant', 'usedFreeOnboardingGeneration', 'activeGenerations', 'lastGenerationAt', 'freeMonthlyCredits', 'tier', 'freeOnboardingAllowed', 'blocked', 'country'];
+      let serverOnlyFields = ['credits', 'maxCredits', 'plan', 'lastMonthlyGrant', 'usedFreeOnboardingGeneration', 'activeGenerations', 'lastGenerationAt', 'lastGenerationRequestAt', 'generationLeaseUntil', 'generationWindowStartedAt', 'generationCountInWindow', 'generationDay', 'generationCountToday', 'freeMonthlyCredits', 'tier', 'freeOnboardingAllowed', 'blocked', 'country'];
       return data.keys().hasAll(['uid', 'email', 'displayName', 'profileImageUrl', 'os', 'lastLoginTime'])
         && !data.keys().hasAny(serverOnlyFields)
         && data.uid is string
@@ -56,7 +56,7 @@ service cloud.firestore {
       // Only Cloud Functions with Admin SDK can modify these fields
       // (includes the country-tier fields: freeMonthlyCredits, tier,
       // freeOnboardingAllowed, blocked, country)
-      let protectedFields = ['credits', 'maxCredits', 'plan', 'lastMonthlyGrant', 'createdAt', 'uid', 'email', 'usedFreeOnboardingGeneration', 'activeGenerations', 'lastGenerationAt', 'freeMonthlyCredits', 'tier', 'freeOnboardingAllowed', 'blocked', 'country'].toSet();
+      let protectedFields = ['credits', 'maxCredits', 'plan', 'lastMonthlyGrant', 'createdAt', 'uid', 'email', 'usedFreeOnboardingGeneration', 'activeGenerations', 'lastGenerationAt', 'lastGenerationRequestAt', 'generationLeaseUntil', 'generationWindowStartedAt', 'generationCountInWindow', 'generationDay', 'generationCountToday', 'freeMonthlyCredits', 'tier', 'freeOnboardingAllowed', 'blocked', 'country'].toSet();
 
       // Allowed fields that users CAN update
       let allowedKeys = ['displayName', 'profileImageUrl', 'profileImageScale', 'profileImageOffsetX', 'profileImageOffsetY', 'lastLoginTime', 'os', 'onboardingCompleted', 'onboardingCompletedAt', 'signedUpDuringOnboarding', 'selectedTheme'].toSet();
@@ -87,8 +87,12 @@ service cloud.firestore {
       // SECURITY: Credit-related fields are BLOCKED - see isValidProfileUpdate()
       allow update: if isOwner(userId) && isValidProfileUpdate();
 
-      // Don't allow deletion of profiles
-      allow delete: if false;
+      // Allow a user to delete THEIR OWN profile (account deletion — required
+      // for App Store / Play compliance). The credit-farm this would otherwise
+      // open (delete doc -> re-init -> fresh free credits) is closed by the
+      // identityLedger: a recreated account under the same sign-in identity is
+      // granted 0 free credits and no free onboarding. See functions/identity.ts.
+      allow delete: if isOwner(userId);
     }
 
     // ============================================================
@@ -154,6 +158,24 @@ service cloud.firestore {
     // these via Admin SDK to send; the user writes their own on token refresh.
     match /fcmTokens/{userId} {
       allow read, write: if isOwner(userId);
+    }
+
+    // ============================================================
+    // IDENTITY LEDGER — anti-farm fingerprints (server-only)
+    // ============================================================
+    // Salted, non-PII hashes of sign-in identities recording that a person
+    // already received their one-time free allowance. Written ONLY by Cloud
+    // Functions (Admin SDK); clients must never read or write it (a client
+    // could otherwise probe or clear their own fingerprint). Explicit deny on
+    // top of the default-deny for clarity of intent.
+    match /identityLedger/{key} {
+      allow read, write: if false;
+    }
+
+    // Project-wide generation counters and circuit-breaker state are written
+    // only by the Admin SDK in Cloud Functions.
+    match /system/{document=**} {
+      allow read, write: if false;
     }
 
     // ============================================================

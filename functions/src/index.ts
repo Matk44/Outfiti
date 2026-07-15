@@ -6,9 +6,10 @@
  *
  * RATE LIMITING & CREDIT PROTECTION:
  * - All generation functions use server-side rate limiting
- * - 15-second cooldown between generations per user
- * - Maximum 3 concurrent generations per user
- * - Credits are only consumed on successful generation
+ * - 20-second cooldown between generation attempts per user
+ * - Maximum 1 concurrent generation per user
+ * - Hard limits of 50 attempts/hour and 100 attempts/day per user
+ * - Credits are reserved before the upstream API call and refunded on failure
  * - All limits enforced atomically via Firestore transactions
  */
 
@@ -32,6 +33,7 @@ export {
   getUserCredits,
   handleCreditTopUp,
   handleCreditTopUp5Pack,
+  grantCreditPack,
 } from './credits';
 
 // ============================================================
@@ -74,6 +76,10 @@ const API_URL = 'https://api.laozhang.ai/v1beta/models/gemini-3.1-flash-image-pr
 const functionOptions = {
   timeoutSeconds: 300, // 5 minutes for AI image generation
   memory: '1GiB' as const,
+  // Bound total scale as a final circuit breaker against a distributed abuse
+  // spike. Each endpoint can process at most 6 requests concurrently.
+  maxInstances: 3,
+  concurrency: 2,
   secrets: [laozhangApiKey],
   enforceAppCheck: true, // Reject requests with missing or invalid App Check tokens
 };
@@ -439,12 +445,12 @@ export const generateFromDescription = onCall(functionOptions, async (request) =
  * This function is specifically for the onboarding flow and does NOT consume credits.
  * Each user can only use this function ONCE (tracked via usedFreeOnboardingGeneration flag).
  *
- * After using this, users still have their full 2 free credits to use post-onboarding.
+ * After using this, users retain whatever credits their configured tier grants.
  *
  * SECURITY:
  * - Requires Firebase Auth
  * - Can only be used once per user (checked atomically via Firestore transaction)
- * - No rate limiting on this single-use function
+ * - Uses the same cooldown, concurrency, hourly and daily attempt limits as paid generation
  *
  * @param selfieBase64 - Base64 encoded selfie image
  * @param userDescription - Text description of desired outfit
@@ -555,6 +561,10 @@ export const generateOnboardingOutfit = onCall(functionOptions, async (request) 
   // error never burns a new user's only free try (they'd otherwise retry into
   // "already used" → paywall on their very first experience).
   try {
+    // Even though this endpoint consumes no credit, route it through the same
+    // server-side attempt limiter so repeated failed/free calls cannot create an
+    // unbounded upstream API bill.
+    return await executeWithRateLimiting(uid, 0, async () => {
     // Map aspect ratio to supported value (default to 3:4 portrait if not provided)
     const aspectRatioStr = aspectRatio
       ? mapToSupportedAspectRatio(aspectRatio)
@@ -609,7 +619,8 @@ export const generateOnboardingOutfit = onCall(functionOptions, async (request) 
 
     console.log(`User ${uid} successfully completed FREE onboarding generation`);
 
-    return { imageBase64: imageData, freeGeneration: true };
+      return { imageBase64: imageData, freeGeneration: true };
+    });
   } catch (error) {
     // Best-effort rollback: give the free try back on failure.
     try {

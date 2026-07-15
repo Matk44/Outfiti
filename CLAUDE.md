@@ -202,6 +202,42 @@ deps firebase_messaging + flutter_local_notifications; Android POST_NOTIFICATION
 default_notification_channel_id "drops". iOS needs an APNs auth key uploaded to Firebase
 + Push Notifications capability in Xcode.
 
+### Paywall — credit packs only (no subscription)
+
+Three one-time credit packs, NO monthly sub in the UI: 40 (Best Value, default
+fallback $14.99) / 15 (Most Popular, $6.99, pre-selected) / 5 (Starter, $3.99).
+Prices are pulled LIVE from RevenueCat (`package.storeProduct.priceString`);
+the dollar amounts above are offline fallbacks only. The three paywall surfaces
+(widgets/paywall_modal.dart, widgets/credit_topup_modal.dart,
+screens/onboarding/onboarding_screen_8.dart) reference RevenueCat PACKAGES
+(`$rc_stylecredits_40pack` / `$rc_stylecredits` / `$rc_stylecredits_5pack`) — NOT
+product ids — so it's OS-agnostic. All purchases grant via the single
+`grantCreditPack` callable, which maps the store product id → credits from
+`functions/src/products.ts` PACK_CREDITS (both App Store `stylecredits_Npack`
+and Play `outfiti_Npack_stylecredits` ids). The webhook shares PACK_CREDITS.
+Monthly (`outfiti_premium_monthly`) is removed from the UI but still handled by
+the webhook/renewal path for any legacy subscribers. Old per-pack callables
+(handleCreditTopUp / handleCreditTopUp5Pack) are kept for already-installed app
+versions.
+
+### Identity ledger (anti-farm) — functions/src/identity.ts
+
+Closes the delete-account -> recreate -> free-credits-again farm WITHOUT a
+broken/locked deletion flow. `deriveIdentityKey(token)` salted-SHA-256-hashes
+the stable sign-in identity (Apple/Google sub, else email) into a non-PII key.
+`initializeUserCredits` reads `identityLedger/{key}`: if present, the (recreated)
+account gets 0 initial credits + 0 monthly + `usedFreeOnboardingGeneration:true`
+(existing onboarding check then routes to paywall). The ledger is written on
+EVERY init (incl. already-initialized logins), so existing users get
+fingerprinted on next open. Fails OPEN (null identity / read error -> grant
+normally). Ledger is Admin-only (firestore.rules deny). Because the farm is
+closed, `users` delete rule is `allow delete: if isOwner` (was `if false`) so
+the client account-deletion flow works and is store-compliant — no app release
+needed. Email/password farmers with fresh emails each time still slip through
+(unavoidable; payoff = 1 credit). PRIVACY: disclose the hashed-identity
+retention in the privacy policy. Known edge: client `user.delete()` can throw
+requires-recent-login on stale sessions (pre-existing; verify on device).
+
 ### Firebase Backend (functions/src/)
 
 TypeScript Cloud Functions proxying to laozhang.ai image generation API:

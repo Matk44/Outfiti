@@ -13,8 +13,9 @@ class RevenueCatService {
   factory RevenueCatService() => _instance;
   RevenueCatService._internal();
 
-  // RevenueCat API Key (iOS)
-  static const String _apiKey = 'appl_kEpfculqaDTCGLbhEqUrSqOBTcA';
+  // RevenueCat public SDK keys are app/platform-specific.
+  static const String _appleApiKey = 'appl_kEpfculqaDTCGLbhEqUrSqOBTcA';
+  static const String _googleApiKey = 'goog_YBLQBeDeyqdBQXNWqxFQYrtLPEX';
 
   // Entitlement ID configured in RevenueCat dashboard
   // IMPORTANT: This must match exactly (case-sensitive) with RevenueCat dashboard
@@ -34,9 +35,17 @@ class RevenueCatService {
     }
 
     try {
+      final apiKey = switch (defaultTargetPlatform) {
+        TargetPlatform.android => _googleApiKey,
+        TargetPlatform.iOS => _appleApiKey,
+        _ => throw UnsupportedError(
+            'RevenueCat is not configured for $defaultTargetPlatform',
+          ),
+      };
+
       // Configure anonymously - DO NOT specify appUserID
       // Users will be identified later via Purchases.logIn()
-      await Purchases.configure(PurchasesConfiguration(_apiKey));
+      await Purchases.configure(PurchasesConfiguration(apiKey));
       _isConfigured = true;
       debugPrint('RevenueCat SDK configured (anonymous mode)');
     } catch (e) {
@@ -112,7 +121,8 @@ class RevenueCatService {
 
     try {
       final offerings = await Purchases.getOfferings();
-      debugPrint('RevenueCat offerings fetched: ${offerings.current?.identifier}');
+      debugPrint(
+          'RevenueCat offerings fetched: ${offerings.current?.identifier}');
       return offerings;
     } catch (e) {
       debugPrint('Error fetching offerings: $e');

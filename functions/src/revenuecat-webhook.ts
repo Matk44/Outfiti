@@ -36,6 +36,7 @@ import * as admin from "firebase-admin";
 import * as logger from "firebase-functions/logger";
 import * as crypto from "crypto";
 import {getWebhookConfig} from "./config-flags";
+import {PACK_CREDITS} from "./products";
 
 if (!admin.apps.length) {
   admin.initializeApp();
@@ -74,13 +75,12 @@ type RevenueCatEventType =
   | "PRODUCT_CHANGE"
   | "SUBSCRIBER_ALIAS";
 
-// Product ID → credits mapping (Outfiti products).
+// Product ID → credits mapping. Credit packs come from the shared PACK_CREDITS
+// map (App Store + Play ids for 40/15/5) so the webhook and the client top-up
+// callable can never disagree. The subscription initial grant is added on top
+// for any legacy subscribers still renewing (monthly is removed from the UI).
 const PRODUCT_CREDITS: Record<string, number> = {
-  // One-time credit purchases (consumables)
-  "stylecredits_15pack": 15,
-  "stylecredits_5pack": 5,
-
-  // Subscription initial grant (renewals handled by PLAN_CONFIG below)
+  ...PACK_CREDITS,
   "outfiti_premium_monthly": 50,
 };
 

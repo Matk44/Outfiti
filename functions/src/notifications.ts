@@ -56,7 +56,12 @@ async function sendToAllTokens(title: string, body: string, type: string): Promi
       tokens: chunk.map((e) => e.token),
       notification: { title, body },
       data: { type },
-      android: { notification: { channelId: 'drops' } },
+      // Custom harp chime on both platforms. Android plays the channel's sound
+      // (set at channel creation); iOS needs the sound named explicitly here —
+      // the Admin SDK can set it, the Firebase Console cannot. 'harp_strum.wav'
+      // must be bundled in the iOS app (Runner target / Copy Bundle Resources).
+      android: { notification: { channelId: 'drops', sound: 'harp_strum' } },
+      apns: { payload: { aps: { sound: 'harp_strum.wav' } } },
     });
     sent += resp.successCount;
     failed += resp.failureCount;

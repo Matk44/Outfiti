@@ -56,7 +56,9 @@ class CreditTopUpModal extends StatefulWidget {
 }
 
 class _CreditTopUpModalState extends State<CreditTopUpModal> {
-  int _selectedPack = 0; // 0 = 15-pack (Best Value), 1 = 5-pack
+  // 0 = 40 (Best Value), 1 = 15 (Most Popular), 2 = 5 (Starter). Defaults to
+  // the most popular pack.
+  int _selectedPack = 1;
   bool _isLoading = true;
   bool _isPurchasing = false;
   bool _isVideoInitialized = false;
@@ -131,10 +133,8 @@ class _CreditTopUpModalState extends State<CreditTopUpModal> {
   Future<void> _handlePurchase() async {
     if (_offerings?.current == null || _isPurchasing) return;
 
-    // Determine which package to purchase based on selection
-    final packageIdentifier = _selectedPack == 0 ? '\$rc_stylecredits' : '\$rc_stylecredits_5pack';
-    final creditsAmount = _selectedPack == 0 ? 15 : 5;
-    final cloudFunctionName = _selectedPack == 0 ? 'handleCreditTopUp' : 'handleCreditTopUp5Pack';
+    // Determine which package to purchase based on selection.
+    final (packageIdentifier, creditsAmount) = _packForSelection(_selectedPack);
 
     // Find the selected credit package
     final package = _offerings!.current!.availablePackages
@@ -178,9 +178,9 @@ class _CreditTopUpModalState extends State<CreditTopUpModal> {
 
       debugPrint('Top-up transaction ID: ${transaction.transactionIdentifier}');
 
-      // 3. Process credit top-up via appropriate Cloud Function
+      // 3. Grant credits (backend maps product id -> credits; OS-agnostic).
       final functions = FirebaseFunctions.instance;
-      await functions.httpsCallable(cloudFunctionName).call({
+      await functions.httpsCallable('grantCreditPack').call({
         'productId': productId,
         'transactionId': transaction.transactionIdentifier,
       });
@@ -428,7 +428,10 @@ class _CreditTopUpModalState extends State<CreditTopUpModal> {
     bool isDark,
     ThemeProvider themeProvider,
   ) {
-    // Get real prices from RevenueCat offerings
+    // Live prices from RevenueCat (fallbacks only if offerings fail to load).
+    final pack40 = _offerings?.current?.availablePackages
+        .where((p) => p.identifier == '\$rc_stylecredits_40pack')
+        .firstOrNull;
     final pack15 = _offerings?.current?.availablePackages
         .where((p) => p.identifier == '\$rc_stylecredits')
         .firstOrNull;
@@ -436,17 +439,18 @@ class _CreditTopUpModalState extends State<CreditTopUpModal> {
         .where((p) => p.identifier == '\$rc_stylecredits_5pack')
         .firstOrNull;
 
-    final price15 = pack15?.storeProduct.priceString ?? '\$4.99';
-    final price5 = pack5?.storeProduct.priceString ?? '\$2.99';
+    final price40 = pack40?.storeProduct.priceString ?? '\$14.99';
+    final price15 = pack15?.storeProduct.priceString ?? '\$6.99';
+    final price5 = pack5?.storeProduct.priceString ?? '\$3.99';
 
     return Column(
       children: [
-        // 15-pack (Best Value)
+        // 40 Style Credits — Best Value
         _buildPackCard(
           isSelected: _selectedPack == 0,
-          title: '15 Style Credits',
-          price: price15,
-          credits: '15 AI outfit try-ons',
+          title: '40 Style Credits',
+          price: price40,
+          credits: '40 AI outfit try-ons',
           subtitle: 'Never expires',
           badge: 'Best Value',
           colorScheme: colorScheme,
@@ -457,9 +461,25 @@ class _CreditTopUpModalState extends State<CreditTopUpModal> {
 
         const SizedBox(height: 12),
 
-        // 5-pack
+        // 15 Style Credits — Most Popular
         _buildPackCard(
           isSelected: _selectedPack == 1,
+          title: '15 Style Credits',
+          price: price15,
+          credits: '15 AI outfit try-ons',
+          subtitle: 'Never expires',
+          badge: 'Most Popular',
+          colorScheme: colorScheme,
+          accent: accent,
+          isDark: isDark,
+          onTap: () => setState(() => _selectedPack = 1),
+        ),
+
+        const SizedBox(height: 12),
+
+        // 5 Style Credits — Starter
+        _buildPackCard(
+          isSelected: _selectedPack == 2,
           title: '5 Style Credits',
           price: price5,
           credits: '5 AI outfit try-ons',
@@ -468,10 +488,23 @@ class _CreditTopUpModalState extends State<CreditTopUpModal> {
           colorScheme: colorScheme,
           accent: accent,
           isDark: isDark,
-          onTap: () => setState(() => _selectedPack = 1),
+          onTap: () => setState(() => _selectedPack = 2),
         ),
       ],
     );
+  }
+
+  /// RevenueCat package identifier + credit amount for the selected pack.
+  (String, int) _packForSelection(int pack) {
+    switch (pack) {
+      case 0:
+        return ('\$rc_stylecredits_40pack', 40);
+      case 2:
+        return ('\$rc_stylecredits_5pack', 5);
+      case 1:
+      default:
+        return ('\$rc_stylecredits', 15);
+    }
   }
 
   Widget _buildPackCard({
@@ -673,7 +706,8 @@ class _CreditTopUpModalState extends State<CreditTopUpModal> {
 
   Widget _buildPurchaseButton(Color accent, ThemeProvider themeProvider) {
     final isDisabled = _isLoading || _isPurchasing || _offerings?.current == null;
-    final buttonText = _selectedPack == 0 ? 'Purchase 15 Credits' : 'Purchase 5 Credits';
+    final (_, selectedCredits) = _packForSelection(_selectedPack);
+    final buttonText = 'Get $selectedCredits Style Credits';
 
     final textColor =
         ThemeData.estimateBrightnessForColor(accent) == Brightness.light

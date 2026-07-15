@@ -52,7 +52,9 @@ class PaywallModal extends StatefulWidget {
 }
 
 class _PaywallModalState extends State<PaywallModal> {
-  int _selectedPlan = 0; // 0 = Monthly (Best Value), 1 = 15-pack, 2 = 5-pack
+  // Credit packs only. 0 = 40-pack (Best Value), 1 = 15-pack, 2 = 5-pack.
+  // Defaults to the 15-credit pack.
+  int _selectedPlan = 1;
   bool _isLoading = true;
   bool _isPurchasing = false;
   bool _isRestoring = false;
@@ -72,7 +74,8 @@ class _PaywallModalState extends State<PaywallModal> {
   }
 
   Future<void> _initializeVideo() async {
-    _videoController = VideoPlayerController.asset('assets/videos/splash_video.mp4');
+    _videoController =
+        VideoPlayerController.asset('assets/videos/splash_video.mp4');
 
     try {
       await _videoController.initialize();
@@ -86,7 +89,8 @@ class _PaywallModalState extends State<PaywallModal> {
 
         // Listen for video completion and pause on final frame
         _videoController.addListener(() {
-          if (_videoController.value.position >= _videoController.value.duration) {
+          if (_videoController.value.position >=
+              _videoController.value.duration) {
             if (mounted) {
               _videoController.pause();
             }
@@ -107,7 +111,8 @@ class _PaywallModalState extends State<PaywallModal> {
       }
 
       // Load offerings with Firebase UID to ensure proper user tracking
-      final offerings = await _revenueCatService.getOfferings(firebaseUid: firebaseUid);
+      final offerings =
+          await _revenueCatService.getOfferings(firebaseUid: firebaseUid);
       if (mounted) {
         setState(() {
           _offerings = offerings;
@@ -118,10 +123,23 @@ class _PaywallModalState extends State<PaywallModal> {
       debugPrint('Error loading offerings: $e');
       if (mounted) {
         setState(() {
-          _error = 'Could not load subscription options';
+          _error = 'Could not load credit options';
           _isLoading = false;
         });
       }
+    }
+  }
+
+  /// RevenueCat package identifier + credit amount for the selected pack.
+  (String, int) _packForPlan(int plan) {
+    switch (plan) {
+      case 0:
+        return ('\$rc_stylecredits_40pack', 40);
+      case 2:
+        return ('\$rc_stylecredits_5pack', 5);
+      case 1:
+      default:
+        return ('\$rc_stylecredits', 15);
     }
   }
 
@@ -134,66 +152,60 @@ class _PaywallModalState extends State<PaywallModal> {
     });
 
     try {
-      // Get current credits BEFORE purchase (for animation)
+      // Current credits BEFORE purchase (for the success animation).
       final previousCredits = await _creditService.getCredits();
       final previousCreditCount = previousCredits.credits;
 
-      // Handle one-time credit purchases (plan == 1 or 2)
-      if (_selectedPlan == 1) {
-        // 15-pack
-        await _handleOneTimePurchase(
-          previousCreditCount: previousCreditCount,
-          packageIdentifier: '\$rc_stylecredits',
-          cloudFunctionName: 'handleCreditTopUp',
-          creditsAmount: 15,
-        );
-        return;
-      } else if (_selectedPlan == 2) {
-        // 5-pack
-        await _handleOneTimePurchase(
-          previousCreditCount: previousCreditCount,
-          packageIdentifier: '\$rc_stylecredits_5pack',
-          cloudFunctionName: 'handleCreditTopUp5Pack',
-          creditsAmount: 5,
-        );
-        return;
-      }
+      final (packageIdentifier, creditsAmount) = _packForPlan(_selectedPlan);
 
-      // Handle Monthly subscription (plan == 0)
-      final package = _offerings!.current!.monthly;
-
+      // Find the selected credit-pack package. RevenueCat resolves the correct
+      // store product per platform, so this is fully OS-agnostic.
+      final package = _offerings!.current!.availablePackages
+          .where((p) => p.identifier == packageIdentifier)
+          .firstOrNull;
       if (package == null) {
-        throw Exception('Selected package not available');
+        throw Exception('Credit package not available');
       }
 
-      // 1. Purchase via RevenueCat
-      await _revenueCatService.purchasePackage(package);
+      // 1. Purchase via RevenueCat.
+      final customerInfo = await _revenueCatService.purchasePackage(package);
 
-      // 2. Wait for RevenueCat to sync data to servers (important for validation)
-      debugPrint('Waiting for RevenueCat to sync purchase data...');
-      await Future.delayed(const Duration(seconds: 3));
+      // 2. Pull the store transaction id for this product (most recent).
+      final productId = package.storeProduct.identifier;
+      final matching = customerInfo.nonSubscriptionTransactions
+          .where((t) => t.productIdentifier == productId)
+          .toList();
+      if (matching.isEmpty) {
+        throw Exception('Transaction not found in purchase response');
+      }
+      final transaction = matching.reduce((a, b) =>
+          DateTime.parse(a.purchaseDate).isAfter(DateTime.parse(b.purchaseDate))
+              ? a
+              : b);
+      if (transaction.transactionIdentifier.isEmpty) {
+        throw Exception('Transaction ID not found in purchase response');
+      }
 
-      // 3. Validate and grant credits via Cloud Function
+      // 3. Grant credits. The backend maps the product id -> credits (works for
+      // both App Store and Play ids), so we don't hardcode per-platform logic.
       final functions = FirebaseFunctions.instance;
-      await functions.httpsCallable('handlePurchaseSuccess').call({
-        'productId': package.storeProduct.identifier,
+      await functions.httpsCallable('grantCreditPack').call({
+        'productId': productId,
+        'transactionId': transaction.transactionIdentifier,
       });
 
-      // 4. Success! Show animated success screen
+      // 4. Success! Animated counter.
       if (mounted) {
-        // Close paywall first
         Navigator.of(context).pop();
-
-        // Then show success screen with animated counter
         await PurchaseSuccessScreen.show(
           context,
           previousCredits: previousCreditCount,
-          creditsAdded: 50,
-          planName: 'Monthly Pro',
+          creditsAdded: creditsAmount,
+          planName: '$creditsAmount Style Credits',
         );
       }
     } on PlatformException catch (e) {
-      // Check if user cancelled
+      // Ignore user cancellation; surface other failures.
       final errorCode = PurchasesErrorHelper.getErrorCode(e);
       if (errorCode != PurchasesErrorCode.purchaseCancelledError) {
         if (mounted) {
@@ -202,75 +214,6 @@ class _PaywallModalState extends State<PaywallModal> {
       }
     } catch (e) {
       debugPrint('Purchase error: $e');
-      if (mounted) {
-        setState(() => _error = 'Something went wrong. Please try again.');
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _isPurchasing = false);
-      }
-    }
-  }
-
-  Future<void> _handleOneTimePurchase({
-    required int previousCreditCount,
-    required String packageIdentifier,
-    required String cloudFunctionName,
-    required int creditsAmount,
-  }) async {
-    try {
-      // Find the consumable credit package
-      final package = _offerings!.current!.availablePackages
-          .where((p) => p.identifier == packageIdentifier)
-          .firstOrNull;
-
-      if (package == null) {
-        throw Exception('Credit package not available');
-      }
-
-      // 1. Purchase via RevenueCat
-      final customerInfo = await _revenueCatService.purchasePackage(package);
-
-      // 2. Extract transaction ID from the purchase
-      final productId = package.storeProduct.identifier;
-      final nonSubTransactions = customerInfo.nonSubscriptionTransactions;
-
-      // Find the most recent transaction for this product
-      final transaction = nonSubTransactions
-          .where((t) => t.productIdentifier == productId)
-          .reduce((a, b) =>
-              DateTime.parse(a.purchaseDate).isAfter(DateTime.parse(b.purchaseDate))
-                  ? a
-                  : b);
-
-      if (transaction.transactionIdentifier.isEmpty) {
-        throw Exception('Transaction ID not found in purchase response');
-      }
-
-      debugPrint('One-time purchase transaction ID: ${transaction.transactionIdentifier}');
-
-      // 3. Process credit top-up via appropriate Cloud Function
-      final functions = FirebaseFunctions.instance;
-      await functions.httpsCallable(cloudFunctionName).call({
-        'productId': productId,
-        'transactionId': transaction.transactionIdentifier,
-      });
-
-      // 4. Success! Show animated success screen
-      if (mounted) {
-        // Close paywall first
-        Navigator.of(context).pop();
-
-        // Then show success screen with animated counter
-        await PurchaseSuccessScreen.show(
-          context,
-          previousCredits: previousCreditCount,
-          creditsAdded: creditsAmount,
-          planName: '$creditsAmount Style Credits',
-        );
-      }
-    } catch (e) {
-      debugPrint('One-time purchase error: $e');
       if (mounted) {
         setState(() => _error = 'Something went wrong. Please try again.');
       }
@@ -360,7 +303,8 @@ class _PaywallModalState extends State<PaywallModal> {
                   width: _videoController.value.size.width,
                   height: _videoController.value.size.height,
                   child: Transform.translate(
-                    offset: const Offset(-30, 0), // Shift left to center subject (adjust as needed)
+                    offset: const Offset(-30,
+                        0), // Shift left to center subject (adjust as needed)
                     child: Transform.scale(
                       scale: 1.15, // Zoom in slightly (adjust as needed)
                       child: VideoPlayer(_videoController),
@@ -402,7 +346,8 @@ class _PaywallModalState extends State<PaywallModal> {
           // Content on top (scrollable to handle error messages)
           SafeArea(
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 16.0),
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 24.0, vertical: 16.0),
               child: Column(
                 children: [
                   // Header with close and restore buttons
@@ -437,7 +382,8 @@ class _PaywallModalState extends State<PaywallModal> {
                   const SizedBox(height: 10),
 
                   // Pricing Cards
-                  _buildPricingCards(colorScheme, accent, isDark, themeProvider),
+                  _buildPricingCards(
+                      colorScheme, accent, isDark, themeProvider),
 
                   const SizedBox(height: 6),
 
@@ -471,7 +417,9 @@ class _PaywallModalState extends State<PaywallModal> {
         width: 40,
         height: 40,
         decoration: BoxDecoration(
-          color: isDark ? Colors.white.withValues(alpha: 0.1) : Colors.black.withValues(alpha: 0.05),
+          color: isDark
+              ? Colors.white.withValues(alpha: 0.1)
+              : Colors.black.withValues(alpha: 0.05),
           shape: BoxShape.circle,
         ),
         child: Icon(
@@ -643,31 +591,32 @@ class _PaywallModalState extends State<PaywallModal> {
     bool isDark,
     ThemeProvider themeProvider,
   ) {
-    // Get real prices from RevenueCat offerings
-    final monthlyPackage = _offerings?.current?.monthly;
-    final creditPackage15 = _offerings?.current?.availablePackages
+    // Live prices from RevenueCat (fallbacks used only if offerings fail to load).
+    final pack40 = _offerings?.current?.availablePackages
+        .where((p) => p.identifier == '\$rc_stylecredits_40pack')
+        .firstOrNull;
+    final pack15 = _offerings?.current?.availablePackages
         .where((p) => p.identifier == '\$rc_stylecredits')
         .firstOrNull;
-    final creditPackage5 = _offerings?.current?.availablePackages
+    final pack5 = _offerings?.current?.availablePackages
         .where((p) => p.identifier == '\$rc_stylecredits_5pack')
         .firstOrNull;
 
-    final monthlyPrice = monthlyPackage?.storeProduct.priceString ?? '\$9.99';
-    final credit15Price = creditPackage15?.storeProduct.priceString ?? '\$4.99';
-    final credit5Price = creditPackage5?.storeProduct.priceString ?? '\$2.99';
+    final price40 = pack40?.storeProduct.priceString ?? '\$14.99';
+    final price15 = pack15?.storeProduct.priceString ?? '\$6.99';
+    final price5 = pack5?.storeProduct.priceString ?? '\$3.99';
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: Column(
         children: [
-          // Monthly Plan (Best Value)
+          // 40 Style Credits — Best Value
           _buildPlanCard(
             isSelected: _selectedPlan == 0,
-            title: 'Monthly Pro',
-            price: monthlyPrice,
-            period: 'per month',
-            credits: '50 outfit try-ons / month',
-            maxBalance: 'Max balance: 100 credits',
+            title: '40 Style Credits',
+            price: price40,
+            period: 'one-time',
+            subtitle: 'Best price per credit',
             badge: 'Best Value',
             colorScheme: colorScheme,
             accent: accent,
@@ -678,14 +627,13 @@ class _PaywallModalState extends State<PaywallModal> {
 
           const SizedBox(height: 12),
 
-          // 15-pack credits
+          // 15 Style Credits
           _buildPlanCard(
             isSelected: _selectedPlan == 1,
             title: '15 Style Credits',
-            price: credit15Price,
+            price: price15,
             period: 'one-time',
-            credits: '15 AI outfit try-ons',
-            maxBalance: 'Never expires',
+            subtitle: 'Our most popular pack',
             badge: null,
             colorScheme: colorScheme,
             accent: accent,
@@ -696,14 +644,13 @@ class _PaywallModalState extends State<PaywallModal> {
 
           const SizedBox(height: 12),
 
-          // 5-pack credits
+          // 5 Style Credits — Starter
           _buildPlanCard(
             isSelected: _selectedPlan == 2,
             title: '5 Style Credits',
-            price: credit5Price,
+            price: price5,
             period: 'one-time',
-            credits: '5 AI outfit try-ons',
-            maxBalance: 'Never expires',
+            subtitle: 'Try it out',
             badge: null,
             colorScheme: colorScheme,
             accent: accent,
@@ -721,8 +668,7 @@ class _PaywallModalState extends State<PaywallModal> {
     required String title,
     required String price,
     required String period,
-    required String credits,
-    required String maxBalance,
+    required String subtitle,
     required String? badge,
     required ColorScheme colorScheme,
     required Color accent,
@@ -744,7 +690,8 @@ class _PaywallModalState extends State<PaywallModal> {
                   : Colors.white.withValues(alpha: 0.08),
               borderRadius: BorderRadius.circular(14),
               border: Border.all(
-                color: isSelected ? accent : Colors.white.withValues(alpha: 0.2),
+                color:
+                    isSelected ? accent : Colors.white.withValues(alpha: 0.2),
                 width: 2,
               ),
               boxShadow: isSelected
@@ -759,79 +706,6 @@ class _PaywallModalState extends State<PaywallModal> {
             ),
             child: Row(
               children: [
-                // Plan details
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      // Title and price row
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            title,
-                            style: GoogleFonts.plusJakartaSans(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.white,
-                            ),
-                          ),
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
-                              Text(
-                                price,
-                                style: GoogleFonts.plusJakartaSans(
-                                  fontSize: 19,
-                                  fontWeight: FontWeight.w700,
-                                  color: Colors.white,
-                                ),
-                              ),
-                              Text(
-                                period,
-                                style: GoogleFonts.plusJakartaSans(
-                                  fontSize: 11,
-                                  color: Colors.white.withValues(alpha: 0.7),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      // Credits info
-                      Row(
-                        children: [
-                          Icon(
-                            Icons.toll,
-                            size: 15,
-                            color: accent,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            credits,
-                            style: GoogleFonts.plusJakartaSans(
-                              fontSize: 11,
-                              color: Colors.white.withValues(alpha: 0.85),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        maxBalance,
-                        style: GoogleFonts.plusJakartaSans(
-                          fontSize: 10,
-                          color: Colors.white.withValues(alpha: 0.6),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(width: 12),
-
                 // Radio indicator
                 AnimatedContainer(
                   duration: const Duration(milliseconds: 200),
@@ -840,23 +714,77 @@ class _PaywallModalState extends State<PaywallModal> {
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     border: Border.all(
-                      color: isSelected ? accent : Colors.white.withValues(alpha: 0.4),
+                      color: isSelected
+                          ? accent
+                          : Colors.white.withValues(alpha: 0.4),
                       width: 2,
                     ),
                     color: isSelected ? accent : Colors.transparent,
                   ),
                   child: isSelected
-                      ? Center(
-                          child: Container(
-                            width: 8,
-                            height: 8,
-                            decoration: const BoxDecoration(
-                              shape: BoxShape.circle,
+                      ? const Icon(
+                          Icons.check,
+                          size: 15,
+                          color: Colors.white,
+                        )
+                      : null,
+                ),
+
+                const SizedBox(width: 14),
+
+                // Plan details
+                Expanded(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              title,
+                              style: GoogleFonts.plusJakartaSans(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              subtitle,
+                              style: GoogleFonts.plusJakartaSans(
+                                fontSize: 11,
+                                color: Colors.white.withValues(alpha: 0.65),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            price,
+                            style: GoogleFonts.plusJakartaSans(
+                              fontSize: 19,
+                              fontWeight: FontWeight.w700,
                               color: Colors.white,
                             ),
                           ),
-                        )
-                      : null,
+                          Text(
+                            period,
+                            style: GoogleFonts.plusJakartaSans(
+                              fontSize: 11,
+                              color: Colors.white.withValues(alpha: 0.7),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -868,7 +796,8 @@ class _PaywallModalState extends State<PaywallModal> {
               top: -10,
               right: 12,
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                     colors: [accent, accent.withValues(alpha: 0.8)],
@@ -887,7 +816,8 @@ class _PaywallModalState extends State<PaywallModal> {
                   style: GoogleFonts.plusJakartaSans(
                     fontSize: 11,
                     fontWeight: FontWeight.w800,
-                    color: ThemeData.estimateBrightnessForColor(accent) == Brightness.light
+                    color: ThemeData.estimateBrightnessForColor(accent) ==
+                            Brightness.light
                         ? Colors.black
                         : Colors.white,
                     letterSpacing: 0.8,
@@ -902,7 +832,7 @@ class _PaywallModalState extends State<PaywallModal> {
 
   Widget _buildFreeTier(ColorScheme colorScheme) {
     return Text(
-      'Free users get 2 outfit try-ons per month',
+      'Style Credits are one-time purchases and never expire',
       style: GoogleFonts.plusJakartaSans(
         fontSize: 10,
         color: Colors.white.withValues(alpha: 0.6),
@@ -918,19 +848,14 @@ class _PaywallModalState extends State<PaywallModal> {
   }
 
   Widget _buildCTAButton(Color accent, ThemeProvider themeProvider) {
-    String buttonText;
-    if (_selectedPlan == 0) {
-      buttonText = 'Start Monthly Plan';
-    } else if (_selectedPlan == 1) {
-      buttonText = 'Purchase 15 Credits';
-    } else {
-      buttonText = 'Purchase 5 Credits';
-    }
-    final isDisabled = _isLoading || _isPurchasing || _offerings?.current == null;
+    const buttonText = 'Continue';
+    final isDisabled =
+        _isLoading || _isPurchasing || _offerings?.current == null;
 
-    final textColor = ThemeData.estimateBrightnessForColor(accent) == Brightness.light
-        ? Colors.black
-        : Colors.white;
+    final textColor =
+        ThemeData.estimateBrightnessForColor(accent) == Brightness.light
+            ? Colors.black
+            : Colors.white;
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 0),
@@ -1057,7 +982,8 @@ class _PaywallModalState extends State<PaywallModal> {
           ),
           children: [
             const TextSpan(
-              text: 'Subscriptions auto-renew. Cancel anytime in settings.\n',
+              text:
+                  'One-time purchase — no subscription. Credits never expire.\n',
             ),
             TextSpan(
               text: 'Terms of Use',
@@ -1068,7 +994,8 @@ class _PaywallModalState extends State<PaywallModal> {
               ),
               recognizer: TapGestureRecognizer()
                 ..onTap = () async {
-                  final uri = Uri.parse('https://www.apple.com/legal/internet-services/itunes/dev/stdeula/');
+                  final uri = Uri.parse(
+                      'https://www.apple.com/legal/internet-services/itunes/dev/stdeula/');
                   if (await canLaunchUrl(uri)) {
                     await launchUrl(uri, mode: LaunchMode.externalApplication);
                   }
@@ -1084,7 +1011,8 @@ class _PaywallModalState extends State<PaywallModal> {
               ),
               recognizer: TapGestureRecognizer()
                 ..onTap = () async {
-                  final uri = Uri.parse('https://matk44.github.io/outfiti-support/outfiti_privacy_policy.html');
+                  final uri = Uri.parse(
+                      'https://matk44.github.io/outfiti-support/outfiti_privacy_policy.html');
                   if (await canLaunchUrl(uri)) {
                     await launchUrl(uri, mode: LaunchMode.externalApplication);
                   }

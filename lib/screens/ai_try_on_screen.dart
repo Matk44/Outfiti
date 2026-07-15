@@ -1174,7 +1174,10 @@ class _AITryOnScreenState extends State<AITryOnScreen>
                   stream: stream,
                   builder: (context, snapshot) {
                     final profileData = snapshot.data?.data();
-                    final profileImageUrl = profileData?['profileImageUrl'] ?? '';
+                    final profileImageUrl =
+                        UserProfileService.usableProfileImageUrl(
+                      profileData?['profileImageUrl'],
+                    );
 
                     // Only show if profile image exists
                     if (profileImageUrl.isEmpty) {
@@ -1741,4 +1744,3 @@ class OutfitStyleOption extends StatelessWidget {
     );
   }
 }
-

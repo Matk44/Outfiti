@@ -11,7 +11,13 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 ///
 /// Sending is done server-side by the weekly `sendWeeklyMostTried` Cloud
 /// Function; this only secures permission + tokens and renders foreground
-/// alerts. Uses the OS default notification sound (no bundled asset needed).
+/// alerts. Uses the custom harp chime so an Outfiti alert sounds distinct from
+/// a normal notification.
+///
+/// The sound file must exist in BOTH native locations (NOT Flutter assets):
+///   Android: android/app/src/main/res/raw/harp_strum.wav  (ref: 'harp_strum')
+///   iOS:     ios/Runner/harp_strum.wav, added to the Runner target in Xcode
+///            (Copy Bundle Resources)                        (ref: 'harp_strum.wav')
 ///
 /// Defensive by design: every step is wrapped so notification setup can never
 /// block or crash app startup.
@@ -20,6 +26,8 @@ class NotificationService {
   static const String _channelName = 'Weekly Outfit Trends';
   static const String _channelDesc =
       'Weekly most-tried outfits and new drops';
+  static const String _soundName = 'harp_strum'; // Android raw res name
+  static const String _iosSound = 'harp_strum.wav'; // file in iOS bundle
 
   final FirebaseMessaging _messaging = FirebaseMessaging.instance;
   final FlutterLocalNotificationsPlugin _local =
@@ -60,6 +68,7 @@ class NotificationService {
           description: _channelDesc,
           importance: Importance.high,
           playSound: true,
+          sound: RawResourceAndroidNotificationSound(_soundName),
         ),
       );
 
@@ -107,8 +116,12 @@ class NotificationService {
             channelDescription: _channelDesc,
             importance: Importance.high,
             priority: Priority.high,
+            sound: RawResourceAndroidNotificationSound(_soundName),
           ),
-          iOS: DarwinNotificationDetails(presentSound: true),
+          iOS: DarwinNotificationDetails(
+            presentSound: true,
+            sound: _iosSound,
+          ),
         ),
       );
     } catch (e) {

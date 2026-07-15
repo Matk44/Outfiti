@@ -1858,7 +1858,9 @@ class _DescribeScreenState extends State<DescribeScreen>
                     final profileData =
                     snapshot.data?.data();
                     final profileImageUrl =
-                        profileData?['profileImageUrl'] ?? '';
+                        UserProfileService.usableProfileImageUrl(
+                      profileData?['profileImageUrl'],
+                    );
 
                     // Only show if profile image exists
                     if (profileImageUrl.isEmpty) {

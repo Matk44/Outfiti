@@ -87,10 +87,19 @@ class _GalleryScreenState extends State<GalleryScreen> {
 
   void _openFullScreen(AssetEntity asset, int index) {
     Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (context) => _FullScreenImageViewer(
-          asset: asset,
+      PageRouteBuilder(
+        opaque: false,
+        barrierColor: Colors.black,
+        transitionDuration: const Duration(milliseconds: 300),
+        reverseTransitionDuration: const Duration(milliseconds: 250),
+        pageBuilder: (_, __, ___) => _FullScreenImageViewer(
+          images: _images,
+          initialIndex: index,
           galleryService: _galleryService,
+        ),
+        transitionsBuilder: (_, animation, __, child) => FadeTransition(
+          opacity: CurvedAnimation(parent: animation, curve: Curves.easeOut),
+          child: child,
         ),
       ),
     );
@@ -401,12 +410,17 @@ class _GalleryImageCardState extends State<_GalleryImageCard> {
 }
 
 /// Full-screen image viewer with pinch-to-zoom and share functionality
+/// Swipeable full-screen viewer: page left/right through the whole gallery,
+/// pinch / double-tap to zoom each image, with a subtle depth animation as
+/// pages slide. Images load lazily (current ± neighbours) and are cached.
 class _FullScreenImageViewer extends StatefulWidget {
-  final AssetEntity asset;
+  final List<AssetEntity> images;
+  final int initialIndex;
   final GalleryService galleryService;
 
   const _FullScreenImageViewer({
-    required this.asset,
+    required this.images,
+    required this.initialIndex,
     required this.galleryService,
   });
 
@@ -415,51 +429,72 @@ class _FullScreenImageViewer extends StatefulWidget {
 }
 
 class _FullScreenImageViewerState extends State<_FullScreenImageViewer> {
-  File? _fullImage;
-  bool _isLoading = true;
-  final TransformationController _transformationController =
-      TransformationController();
+  late final PageController _pageController;
+  late int _currentIndex;
+
+  // Per-index full-image files (present key + null value = load failed).
+  final Map<int, File?> _files = {};
+  final Set<int> _inFlight = {};
+  // Per-index zoom controllers, owned here so we can reset the page we leave.
+  final Map<int, TransformationController> _zoom = {};
 
   @override
   void initState() {
     super.initState();
-    _loadFullImage();
+    _currentIndex = widget.initialIndex;
+    _pageController = PageController(initialPage: widget.initialIndex);
+    _preloadAround(_currentIndex);
   }
 
   @override
   void dispose() {
-    _transformationController.dispose();
+    _pageController.dispose();
+    for (final c in _zoom.values) {
+      c.dispose();
+    }
     super.dispose();
   }
 
-  Future<void> _loadFullImage() async {
-    final file = await widget.galleryService.getFullImage(widget.asset);
-    if (mounted) {
-      setState(() {
-        _fullImage = file;
-        _isLoading = false;
-      });
-    }
+  TransformationController _zoomFor(int i) =>
+      _zoom.putIfAbsent(i, () => TransformationController());
+
+  void _preloadAround(int i) {
+    _ensureLoaded(i);
+    _ensureLoaded(i - 1);
+    _ensureLoaded(i + 1);
   }
 
-  Future<void> _shareImage() async {
-    if (_fullImage != null) {
-      // Get the screen size for iPad popover positioning
-      final box = context.findRenderObject() as RenderBox?;
-      final sharePositionOrigin = box != null
-          ? box.localToGlobal(Offset.zero) & box.size
-          : null;
-
-      await Share.shareXFiles(
-        [XFile(_fullImage!.path)],
-        text: 'Check out my outfit created by Outfiti! https://apps.apple.com/us/app/outfiti/id6757889234',
-        sharePositionOrigin: sharePositionOrigin,
-      );
-    }
+  Future<void> _ensureLoaded(int i) async {
+    if (i < 0 || i >= widget.images.length) return;
+    if (_files.containsKey(i) || _inFlight.contains(i)) return;
+    _inFlight.add(i);
+    final file = await widget.galleryService.getFullImage(widget.images[i]);
+    if (!mounted) return;
+    setState(() {
+      _files[i] = file;
+      _inFlight.remove(i);
+    });
   }
 
-  void _resetZoom() {
-    _transformationController.value = Matrix4.identity();
+  void _onPageChanged(int i) {
+    // Reset zoom on the page we just left so returning to it starts fresh.
+    _zoom[_currentIndex]?.value = Matrix4.identity();
+    setState(() => _currentIndex = i);
+    _preloadAround(i);
+  }
+
+  Future<void> _shareCurrent() async {
+    final file = _files[_currentIndex];
+    if (file == null) return;
+    final box = context.findRenderObject() as RenderBox?;
+    final sharePositionOrigin =
+        box != null ? box.localToGlobal(Offset.zero) & box.size : null;
+    await Share.shareXFiles(
+      [XFile(file.path)],
+      text:
+          'Check out my outfit created by Outfiti! https://apps.apple.com/us/app/outfiti/id6757889234',
+      sharePositionOrigin: sharePositionOrigin,
+    );
   }
 
   @override
@@ -472,6 +507,15 @@ class _FullScreenImageViewerState extends State<_FullScreenImageViewer> {
       appBar: AppBar(
         backgroundColor: Colors.black.withValues(alpha: 0.5),
         elevation: 0,
+        centerTitle: true,
+        title: Text(
+          '${_currentIndex + 1} / ${widget.images.length}',
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 15,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: Colors.white),
           onPressed: () => Navigator.of(context).pop(),
@@ -479,57 +523,134 @@ class _FullScreenImageViewerState extends State<_FullScreenImageViewer> {
         actions: [
           IconButton(
             icon: const Icon(Icons.ios_share, color: Colors.white),
-            onPressed: _shareImage,
+            onPressed: _shareCurrent,
             tooltip: 'Share',
-          ),
-          IconButton(
-            icon: const Icon(Icons.zoom_out_map, color: Colors.white),
-            onPressed: _resetZoom,
-            tooltip: 'Reset zoom',
           ),
         ],
       ),
-      body: _isLoading
-          ? Center(
-              child: CircularProgressIndicator(
-                color: colorScheme.secondary,
-              ),
-            )
-          : _fullImage == null
-              ? Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(
-                        Icons.error_outline,
-                        size: 48,
-                        color: Colors.white.withValues(alpha: 0.5),
-                      ),
-                      const SizedBox(height: 16),
-                      const Text(
-                        'Failed to load image',
-                        style: TextStyle(color: Colors.white70),
-                      ),
-                    ],
-                  ),
+      body: PageView.builder(
+        controller: _pageController,
+        onPageChanged: _onPageChanged,
+        itemCount: widget.images.length,
+        itemBuilder: (context, i) {
+          final page = _ViewerPage(
+            asset: widget.images[i],
+            file: _files[i],
+            failed: _files.containsKey(i) && _files[i] == null,
+            controller: _zoomFor(i),
+            accent: colorScheme.secondary,
+            // Only the active page carries the Hero, so the open/close flight
+            // animates exactly one image (off-screen PageView neighbours share
+            // grid tags and would otherwise double-fly).
+            isActive: i == _currentIndex,
+          );
+
+          // Subtle depth: the centred page is full-size; neighbours ease down
+          // slightly as they slide, giving a premium carousel feel.
+          return AnimatedBuilder(
+            animation: _pageController,
+            builder: (context, child) {
+              double scale = 1.0;
+              if (_pageController.position.hasContentDimensions &&
+                  _pageController.position.haveDimensions) {
+                final current = _pageController.page ?? _currentIndex.toDouble();
+                final distance = (current - i).abs().clamp(0.0, 1.0);
+                scale = 1.0 - distance * 0.10;
+              }
+              return Transform.scale(scale: scale, child: child);
+            },
+            child: page,
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// A single zoomable page inside the swipeable viewer.
+class _ViewerPage extends StatefulWidget {
+  final AssetEntity asset;
+  final File? file;
+  final bool failed;
+  final TransformationController controller;
+  final Color accent;
+  final bool isActive;
+
+  const _ViewerPage({
+    required this.asset,
+    required this.file,
+    required this.failed,
+    required this.controller,
+    required this.accent,
+    required this.isActive,
+  });
+
+  @override
+  State<_ViewerPage> createState() => _ViewerPageState();
+}
+
+class _ViewerPageState extends State<_ViewerPage> {
+  Offset? _doubleTapPosition;
+
+  void _handleDoubleTap() {
+    final isZoomed = widget.controller.value != Matrix4.identity();
+    if (isZoomed) {
+      widget.controller.value = Matrix4.identity();
+      return;
+    }
+    const scale = 2.5;
+    final pos = _doubleTapPosition;
+    // Uniform scale about the double-tapped point (0,0 fallback), built
+    // directly in column-major order to avoid deprecated matrix mutators.
+    final tx = pos == null ? 0.0 : -pos.dx * (scale - 1);
+    final ty = pos == null ? 0.0 : -pos.dy * (scale - 1);
+    widget.controller.value = Matrix4(
+      scale, 0, 0, 0, //
+      0, scale, 0, 0, //
+      0, 0, 1, 0, //
+      tx, ty, 0, 1, //
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.failed) {
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(Icons.error_outline,
+                size: 48, color: Colors.white.withValues(alpha: 0.5)),
+            const SizedBox(height: 16),
+            const Text('Failed to load image',
+                style: TextStyle(color: Colors.white70)),
+          ],
+        ),
+      );
+    }
+
+    if (widget.file == null) {
+      return Center(child: CircularProgressIndicator(color: widget.accent));
+    }
+
+    final image = Image.file(widget.file!, fit: BoxFit.contain);
+
+    return GestureDetector(
+      onDoubleTapDown: (d) => _doubleTapPosition = d.localPosition,
+      onDoubleTap: _handleDoubleTap,
+      child: InteractiveViewer(
+        transformationController: widget.controller,
+        minScale: 1.0,
+        maxScale: 4.0,
+        child: Center(
+          child: widget.isActive
+              ? Hero(
+                  tag: 'gallery_image_${widget.asset.id}',
+                  child: image,
                 )
-              : GestureDetector(
-                  onDoubleTap: _resetZoom,
-                  child: InteractiveViewer(
-                    transformationController: _transformationController,
-                    minScale: 0.5,
-                    maxScale: 4.0,
-                    child: Center(
-                      child: Hero(
-                        tag: 'gallery_image_${widget.asset.id}',
-                        child: Image.file(
-                          _fullImage!,
-                          fit: BoxFit.contain,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
+              : image,
+        ),
+      ),
     );
   }
 }

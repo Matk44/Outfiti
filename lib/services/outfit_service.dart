@@ -21,7 +21,6 @@ class RateLimitCooldownException implements Exception {
   @override
   String toString() => 'RateLimitCooldownException: $message (retry after ${retryAfterSeconds}s)';
 }
-
 /// Exception thrown when user has too many concurrent generations
 class ConcurrentLimitException implements Exception {
   final String message;
@@ -1234,6 +1233,14 @@ void handleRateLimitErrors(FirebaseFunctionsException e) {
         case 'concurrent_limit':
           throw ConcurrentLimitException(
             message: e.message ?? 'Too many requests in progress',
+          );
+        case 'hourly_limit':
+        case 'daily_limit':
+        case 'global_hourly_limit':
+        case 'global_daily_limit':
+          throw RateLimitCooldownException(
+            retryAfterSeconds: retryAfterSeconds ?? 3600,
+            message: e.message ?? 'Generation limit reached. Please try again later.',
           );
         case 'insufficient_credits':
           throw InsufficientCreditsException(

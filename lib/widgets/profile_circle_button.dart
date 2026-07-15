@@ -34,7 +34,9 @@ class ProfileCircleButton extends StatelessWidget {
       stream: stream,
       builder: (context, snapshot) {
         final profileData = snapshot.data?.data();
-        final profileImageUrl = profileData?['profileImageUrl'] ?? '';
+        final profileImageUrl = UserProfileService.usableProfileImageUrl(
+          profileData?['profileImageUrl'],
+        );
 
         return Consumer<ThemeProvider>(
           builder: (context, themeProvider, child) {

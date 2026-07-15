@@ -213,6 +213,7 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
 
   bool get _canGenerate =>
       _userImage != null &&
+      !_isLoadingProfileImage &&
       (_mode == _PickerMode.styles
           ? _selectedOutfit != null
           : _description.trim().isNotEmpty);
@@ -289,28 +290,27 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
 
     try {
       final profile = await _profileService.getUserProfile();
-      final profileImageUrl = profile?['profileImageUrl'] ?? '';
+      final profileImageUrl = UserProfileService.usableProfileImageUrl(
+        profile?['profileImageUrl'],
+      );
 
       if (profileImageUrl.isNotEmpty) {
         final response = await http.get(Uri.parse(profileImageUrl));
-        if (response.statusCode == 200 && mounted) {
-          final bytes = response.bodyBytes;
-          final aspectRatio = await _calculateAspectRatio(bytes);
-          setState(() {
-            _userImage = bytes;
-            _imageAspectRatio = aspectRatio;
-            _isLoadingProfileImage = false;
-          });
-          widget.onImageLoaded?.call();
-        }
-      } else {
-        if (mounted) {
-          setState(() {
-            _isLoadingProfileImage = false;
-          });
-        }
+        if (response.statusCode != 200) return;
+
+        final bytes = response.bodyBytes;
+        final aspectRatio = await _calculateAspectRatio(bytes);
+        if (!mounted) return;
+
+        setState(() {
+          _userImage = bytes;
+          _imageAspectRatio = aspectRatio;
+        });
+        widget.onImageLoaded?.call();
       }
     } catch (e) {
+      debugPrint('Error loading onboarding profile image: $e');
+    } finally {
       if (mounted) {
         setState(() {
           _isLoadingProfileImage = false;
@@ -321,6 +321,10 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
 
   // Pick image and upload to Firebase as profile image
   Future<void> _pickImage() async {
+    Uint8List? previousImage;
+    var previousAspectRatio = _imageAspectRatio;
+    var previewChanged = false;
+
     try {
       final XFile? image = await _picker.pickImage(
         source: ImageSource.gallery,
@@ -330,13 +334,21 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
       );
 
       if (image != null) {
-        setState(() {
-          _isLoadingProfileImage = true;
-        });
-
         // Read bytes for display
         final bytes = await image.readAsBytes();
         final aspectRatio = await _calculateAspectRatio(bytes);
+        if (!mounted) return;
+
+        previousImage = _userImage;
+        previousAspectRatio = _imageAspectRatio;
+        previewChanged = true;
+        setState(() {
+          // Show the selected photo immediately in the compact circle while the
+          // Firebase upload continues in the background.
+          _userImage = bytes;
+          _imageAspectRatio = aspectRatio;
+          _isLoadingProfileImage = true;
+        });
 
         // Upload to Firebase Storage
         final imageFile = File(image.path);
@@ -344,8 +356,6 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
 
         if (mounted) {
           setState(() {
-            _userImage = bytes;
-            _imageAspectRatio = aspectRatio;
             _isLoadingProfileImage = false;
           });
           widget.onImageLoaded?.call();
@@ -354,6 +364,10 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
     } catch (e) {
       if (mounted) {
         setState(() {
+          if (previewChanged) {
+            _userImage = previousImage;
+            _imageAspectRatio = previousAspectRatio;
+          }
           _isLoadingProfileImage = false;
         });
         ScaffoldMessenger.of(context).showSnackBar(
@@ -446,11 +460,12 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
         children: [
           const SizedBox(height: 8),
 
-          // Preview Card - takes available space
-          Expanded(
-            flex: 5,
-            child: _buildPreviewCard(colorScheme),
-          ),
+          // Match the Describe screen: the empty upload card is the hero, then
+          // it collapses into a circular photo as soon as a selfie is selected.
+          if (_userImage == null)
+            Expanded(child: _buildPreviewCard(colorScheme))
+          else
+            _buildCompactPhoto(colorScheme),
 
           const SizedBox(height: 12),
 
@@ -461,14 +476,27 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
 
           // Body swaps based on mode
           if (_mode == _PickerMode.styles) ...[
-            OutfitStyleIsland(
-              selectedStyle: _selectedOutfit,
-              onStyleSelected: (style) {
-                setState(() {
-                  _selectedOutfit = style;
-                });
-              },
-            ),
+            if (_userImage == null)
+              OutfitStyleIsland(
+                selectedStyle: _selectedOutfit,
+                onStyleSelected: (style) {
+                  setState(() {
+                    _selectedOutfit = style;
+                  });
+                },
+              )
+            else
+              Expanded(
+                child: OutfitStyleIsland(
+                  expandGrid: true,
+                  selectedStyle: _selectedOutfit,
+                  onStyleSelected: (style) {
+                    setState(() {
+                      _selectedOutfit = style;
+                    });
+                  },
+                ),
+              ),
             const SizedBox(height: 12),
             _buildStylesActionBar(theme, colorScheme),
           ] else ...[
@@ -757,6 +785,126 @@ class _OnboardingScreen3State extends State<OnboardingScreen3> {
         ),
       ),
     );
+  }
+
+  /// Compact circular photo shown once a selfie is selected. The progress
+  /// overlay makes the Firebase upload explicit without hiding the style grid.
+  Widget _buildCompactPhoto(ColorScheme colorScheme) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Stack(
+            alignment: Alignment.center,
+            children: [
+              Container(
+                width: 120,
+                height: 120,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: colorScheme.secondary.withValues(alpha: 0.4),
+                    width: 2,
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: colorScheme.secondary.withValues(alpha: 0.2),
+                      blurRadius: 16,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: ClipOval(
+                  child: Image.memory(
+                    _userImage!,
+                    fit: BoxFit.cover,
+                    width: 120,
+                    height: 120,
+                  ),
+                ),
+              ),
+              if (_isLoadingProfileImage)
+                Container(
+                  width: 120,
+                  height: 120,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: Colors.black.withValues(alpha: 0.5),
+                  ),
+                  child: Center(
+                    child: CircularProgressIndicator(
+                      color: colorScheme.secondary,
+                      strokeWidth: 3,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(width: 16),
+          Flexible(
+            child: _isLoadingProfileImage
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          color: colorScheme.secondary,
+                          strokeWidth: 2,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          'Uploading photo...',
+                          style: TextStyle(
+                            color: colorScheme.onSurfaceVariant,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : OutlinedButton.icon(
+                    onPressed: _pickImage,
+                    icon: Icon(
+                      Icons.photo_camera_outlined,
+                      size: 16,
+                      color: colorScheme.secondary,
+                    ),
+                    label: Text(
+                      'Change',
+                      style: TextStyle(
+                        color: colorScheme.secondary,
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13,
+                      ),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      side: BorderSide(
+                        color: colorScheme.secondary.withValues(alpha: 0.5),
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    ).animate().fadeIn(duration: 300.ms).scale(
+          begin: const Offset(0.9, 0.9),
+          end: const Offset(1.0, 1.0),
+          duration: 300.ms,
+          curve: Curves.easeOut,
+        );
   }
 
   Widget _buildPreviewCard(ColorScheme colorScheme) {

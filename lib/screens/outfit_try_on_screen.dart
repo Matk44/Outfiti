@@ -918,7 +918,10 @@ class _OutfitTryOnScreenState extends State<OutfitTryOnScreen>
                         stream: stream,
                         builder: (context, snapshot) {
                           final profileData = snapshot.data?.data();
-                          final profileImageUrl = profileData?['profileImageUrl'] ?? '';
+                          final profileImageUrl =
+                              UserProfileService.usableProfileImageUrl(
+                            profileData?['profileImageUrl'],
+                          );
 
                           // Only show if profile image exists
                           if (profileImageUrl.isEmpty) {

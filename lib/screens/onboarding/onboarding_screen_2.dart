@@ -44,7 +44,9 @@ class _OnboardingScreen2State extends State<OnboardingScreen2> {
     if (profile != null && mounted) {
       setState(() {
         _nameController.text = profile['displayName'] ?? '';
-        _profileImageUrl = profile['profileImageUrl'] ?? '';
+        _profileImageUrl = UserProfileService.usableProfileImageUrl(
+          profile['profileImageUrl'],
+        );
         _selectedTheme = profile['selectedTheme'];
       });
 

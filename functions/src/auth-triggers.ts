@@ -27,16 +27,15 @@ const db = admin.firestore();
 /**
  * Triggered when a new user is created in Firebase Auth.
  *
- * Creates a Firestore user document with all required fields including:
- * - Profile fields (uid, email, displayName, etc.)
- * - Credit system fields (plan, credits, maxCredits)
- * - Timestamps
+ * Creates a Firestore user document with the required profile fields. Credit
+ * policy is deliberately initialized only by initializeUserCredits, which can
+ * apply country tiers and the identity anti-farming ledger.
  *
  * Uses a Firestore transaction to ensure atomic read-modify-write,
  * preventing race conditions with app-side profile initialization.
  *
- * This is idempotent - if the document already exists (created by app),
- * it will only add missing credit fields.
+ * This is idempotent: if the app already created the document, the trigger
+ * leaves it unchanged.
  */
 export const onUserCreated = functions
   .runWith({
@@ -58,20 +57,7 @@ export const onUserCreated = functions
 
         if (doc.exists) {
           // Document already exists (app created it faster, or restored user)
-          console.log(`Auth trigger: User doc already exists for ${uid}, checking completeness`);
-
-          // Check if credits are initialized - if not, add them
-          const data = doc.data();
-          if (data && data.credits === undefined) {
-            transaction.update(userRef, {
-              plan: 'free',
-              credits: 2,
-              maxCredits: 2,
-              lastMonthlyGrant: admin.firestore.FieldValue.serverTimestamp(),
-            });
-            console.log(`Auth trigger: Added missing credits to ${uid}`);
-          }
-
+          console.log(`Auth trigger: User doc already exists for ${uid}`);
           return;
         }
 
@@ -81,15 +67,14 @@ export const onUserCreated = functions
           uid: uid,
           email: user.email || '',
           displayName: user.displayName || '',
-          profileImageUrl: user.photoURL || '',
+          // Google account avatars are low-resolution headshots, not suitable
+          // full-body inputs for outfit generation. Users can upload a photo in
+          // the app instead.
+          profileImageUrl: user.providerData.some(
+            (provider) => provider.providerId === 'google.com',
+          ) ? '' : (user.photoURL || ''),
           selectedTheme: 'Divine Gold',
           os: 'unknown',  // Can't determine from server
-
-          // Credit system fields (free tier defaults)
-          plan: 'free',
-          credits: 2,
-          maxCredits: 2,
-          lastMonthlyGrant: admin.firestore.FieldValue.serverTimestamp(),
 
           // Timestamps
           createdAt: admin.firestore.FieldValue.serverTimestamp(),

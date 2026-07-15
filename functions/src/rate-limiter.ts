@@ -3,13 +3,17 @@
  *
  * SECURITY: All rate limiting is enforced server-side in Cloud Functions.
  * This module provides atomic operations to:
- * - Enforce minimum time between generations (15-20 seconds cooldown)
- * - Limit concurrent generations per user (max 3)
- * - Safely consume credits only on successful generation
+ * - Enforce minimum time between generation attempts
+ * - Limit each user to one paid API request at a time
+ * - Enforce hard hourly and daily attempt ceilings
+ * - Reserve credits before the paid API call and refund on failure
  *
  * Firestore Schema (users/{uid}):
- * - lastGenerationAt: Timestamp - Last successful generation time
+ * - lastGenerationRequestAt: Timestamp - Last generation attempt time
  * - activeGenerations: number - Count of currently running generations
+ * - generationLeaseUntil: Timestamp - Automatic recovery for timed-out calls
+ * - generationWindowStartedAt / generationCountInWindow: hourly fixed window
+ * - generationDay / generationCountToday: UTC daily fixed window
  * - credits: number - User's available style credits
  */
 
@@ -28,10 +32,21 @@ const db = admin.firestore();
 // ============================================================
 
 /** Minimum seconds between generation requests (cooldown period) */
-const MIN_GENERATION_INTERVAL_SECONDS = 15;
+const MIN_GENERATION_INTERVAL_SECONDS = 20;
 
 /** Maximum concurrent generations allowed per user */
-const MAX_CONCURRENT_GENERATIONS = 3;
+const MAX_CONCURRENT_GENERATIONS = 1;
+
+/** Hard caps count attempts, not only successes, because failed upstream calls can still cost money. */
+const MAX_GENERATION_ATTEMPTS_PER_HOUR = 50;
+const MAX_GENERATION_ATTEMPTS_PER_DAY = 100;
+
+/** Project-wide circuit breaker against abuse spread across many accounts. */
+const MAX_GLOBAL_GENERATION_ATTEMPTS_PER_HOUR = 500;
+const MAX_GLOBAL_GENERATION_ATTEMPTS_PER_DAY = 5000;
+
+/** Slightly longer than the 5 minute generation function timeout. */
+const GENERATION_LEASE_SECONDS = 360;
 
 // ============================================================
 // TYPES
@@ -43,7 +58,14 @@ export interface RateLimitResult {
   /** Error message if not allowed */
   errorMessage?: string;
   /** Error code for client handling */
-  errorCode?: 'cooldown' | 'concurrent_limit' | 'insufficient_credits';
+  errorCode?:
+    | 'cooldown'
+    | 'concurrent_limit'
+    | 'hourly_limit'
+    | 'daily_limit'
+    | 'global_hourly_limit'
+    | 'global_daily_limit'
+    | 'insufficient_credits';
   /** Seconds until next allowed generation (for cooldown) */
   retryAfterSeconds?: number;
 }
@@ -65,10 +87,10 @@ export interface GenerationContext {
  * Check rate limits and acquire a generation slot atomically.
  *
  * This function performs the following in a Firestore transaction:
- * 1. Check if enough time has passed since lastGenerationAt (15s cooldown)
- * 2. Check if user has available generation slots (max 3 concurrent)
- * 3. Check if user has enough credits
- * 4. If all checks pass, increment activeGenerations counter
+ * 1. Check the account/region and request cooldown
+ * 2. Enforce one active generation plus hourly/daily ceilings
+ * 3. Check and reserve the required credits
+ * 4. Acquire a time-limited generation lease
  *
  * IMPORTANT: Caller MUST call releaseGenerationSlot() after generation completes
  * (success or failure) to decrement the counter and prevent stuck state.
@@ -82,10 +104,12 @@ export async function acquireGenerationSlot(
   creditsRequired: number = 1
 ): Promise<GenerationContext> {
   const userRef = db.collection('users').doc(uid);
+  const globalUsageRef = db.collection('system').doc('generationUsage');
 
   try {
     await db.runTransaction(async (transaction) => {
       const userDoc = await transaction.get(userRef);
+      const globalUsageDoc = await transaction.get(globalUsageRef);
 
       if (!userDoc.exists) {
         throw new HttpsError(
@@ -98,13 +122,26 @@ export async function acquireGenerationSlot(
       const now = admin.firestore.Timestamp.now();
       const currentCredits = userData.credits ?? 0;
       const activeGenerations = userData.activeGenerations ?? 0;
-      const lastGenerationAt = userData.lastGenerationAt as admin.firestore.Timestamp | undefined;
+      const lastGenerationRequestAt = (
+        userData.lastGenerationRequestAt ?? userData.lastGenerationAt
+      ) as admin.firestore.Timestamp | undefined;
+      const generationLeaseUntil = userData.generationLeaseUntil as
+        | admin.firestore.Timestamp
+        | undefined;
+
+      if (userData.blocked === true) {
+        throw new HttpsError(
+          'permission-denied',
+          'Outfit generation is not available for this account.',
+          { errorCode: 'region_blocked' }
+        );
+      }
 
       // --------------------------------------------------------
       // CHECK 1: Cooldown period (minimum time between generations)
       // --------------------------------------------------------
-      if (lastGenerationAt) {
-        const elapsedSeconds = (now.toMillis() - lastGenerationAt.toMillis()) / 1000;
+      if (lastGenerationRequestAt) {
+        const elapsedSeconds = (now.toMillis() - lastGenerationRequestAt.toMillis()) / 1000;
         const remainingCooldown = Math.ceil(MIN_GENERATION_INTERVAL_SECONDS - elapsedSeconds);
 
         if (elapsedSeconds < MIN_GENERATION_INTERVAL_SECONDS) {
@@ -123,7 +160,11 @@ export async function acquireGenerationSlot(
       // --------------------------------------------------------
       // CHECK 2: Concurrent generation limit
       // --------------------------------------------------------
-      if (activeGenerations >= MAX_CONCURRENT_GENERATIONS) {
+      const hasActiveLease = generationLeaseUntil
+        ? generationLeaseUntil.toMillis() > now.toMillis()
+        : activeGenerations > 0;
+
+      if (activeGenerations >= MAX_CONCURRENT_GENERATIONS && hasActiveLease) {
         console.log(
           `Rate limit: User ${uid} has ${activeGenerations} active generations (max: ${MAX_CONCURRENT_GENERATIONS})`
         );
@@ -135,7 +176,107 @@ export async function acquireGenerationSlot(
       }
 
       // --------------------------------------------------------
-      // CHECK 3: Credit availability
+      // CHECK 3: Hourly and daily hard spend ceilings
+      // --------------------------------------------------------
+      let hourlyWindowStart = userData.generationWindowStartedAt as
+        | admin.firestore.Timestamp
+        | undefined;
+      let hourlyCount = Number.isInteger(userData.generationCountInWindow)
+        ? Math.max(0, userData.generationCountInWindow)
+        : 0;
+
+      if (
+        !hourlyWindowStart ||
+        now.toMillis() - hourlyWindowStart.toMillis() >= 60 * 60 * 1000
+      ) {
+        hourlyWindowStart = now;
+        hourlyCount = 0;
+      }
+
+      if (hourlyCount >= MAX_GENERATION_ATTEMPTS_PER_HOUR) {
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil(
+            (hourlyWindowStart.toMillis() + 60 * 60 * 1000 - now.toMillis()) / 1000
+          )
+        );
+        throw new HttpsError(
+          'resource-exhausted',
+          'Hourly generation limit reached. Please try again later.',
+          { errorCode: 'hourly_limit', retryAfterSeconds }
+        );
+      }
+
+      const currentUtcDay = new Date(now.toMillis()).toISOString().slice(0, 10);
+      const storedUtcDay = typeof userData.generationDay === 'string'
+        ? userData.generationDay
+        : '';
+      const dailyCount = storedUtcDay === currentUtcDay && Number.isInteger(userData.generationCountToday)
+        ? Math.max(0, userData.generationCountToday)
+        : 0;
+
+      if (dailyCount >= MAX_GENERATION_ATTEMPTS_PER_DAY) {
+        const nextUtcDay = Date.parse(`${currentUtcDay}T00:00:00.000Z`) + 24 * 60 * 60 * 1000;
+        const retryAfterSeconds = Math.max(1, Math.ceil((nextUtcDay - now.toMillis()) / 1000));
+        throw new HttpsError(
+          'resource-exhausted',
+          'Daily generation limit reached. Please try again tomorrow.',
+          { errorCode: 'daily_limit', retryAfterSeconds }
+        );
+      }
+
+      // --------------------------------------------------------
+      // CHECK 4: Project-wide circuit breaker
+      // --------------------------------------------------------
+      const globalData = globalUsageDoc.data() ?? {};
+      let globalHourlyWindowStart = globalData.hourlyWindowStartedAt as
+        | admin.firestore.Timestamp
+        | undefined;
+      let globalHourlyCount = Number.isInteger(globalData.hourlyCount)
+        ? Math.max(0, globalData.hourlyCount)
+        : 0;
+
+      if (
+        !globalHourlyWindowStart ||
+        now.toMillis() - globalHourlyWindowStart.toMillis() >= 60 * 60 * 1000
+      ) {
+        globalHourlyWindowStart = now;
+        globalHourlyCount = 0;
+      }
+
+      if (globalHourlyCount >= MAX_GLOBAL_GENERATION_ATTEMPTS_PER_HOUR) {
+        const retryAfterSeconds = Math.max(
+          1,
+          Math.ceil(
+            (globalHourlyWindowStart.toMillis() + 60 * 60 * 1000 - now.toMillis()) / 1000
+          )
+        );
+        console.error('Global hourly generation circuit breaker activated');
+        throw new HttpsError(
+          'resource-exhausted',
+          'Generation is temporarily busy. Please try again later.',
+          { errorCode: 'global_hourly_limit', retryAfterSeconds }
+        );
+      }
+
+      const globalDay = typeof globalData.day === 'string' ? globalData.day : '';
+      const globalDailyCount = globalDay === currentUtcDay && Number.isInteger(globalData.dailyCount)
+        ? Math.max(0, globalData.dailyCount)
+        : 0;
+
+      if (globalDailyCount >= MAX_GLOBAL_GENERATION_ATTEMPTS_PER_DAY) {
+        const nextUtcDay = Date.parse(`${currentUtcDay}T00:00:00.000Z`) + 24 * 60 * 60 * 1000;
+        const retryAfterSeconds = Math.max(1, Math.ceil((nextUtcDay - now.toMillis()) / 1000));
+        console.error('Global daily generation circuit breaker activated');
+        throw new HttpsError(
+          'resource-exhausted',
+          'Today’s generation capacity has been reached. Please try again tomorrow.',
+          { errorCode: 'global_daily_limit', retryAfterSeconds }
+        );
+      }
+
+      // --------------------------------------------------------
+      // CHECK 5: Credit availability
       // --------------------------------------------------------
       if (currentCredits < creditsRequired) {
         console.log(
@@ -151,15 +292,40 @@ export async function acquireGenerationSlot(
       // --------------------------------------------------------
       // ALL CHECKS PASSED: Acquire generation slot
       // --------------------------------------------------------
-      // Increment activeGenerations counter (will be decremented after generation)
-      // NOTE: We do NOT consume credits here - only after successful generation
+      // Reserve the credit BEFORE calling the paid upstream API. This closes the
+      // race where several concurrent calls could all observe the same credit.
+      // A failed generation is refunded by releaseGenerationSlot().
       transaction.update(userRef, {
-        activeGenerations: admin.firestore.FieldValue.increment(1),
+        activeGenerations: 1,
+        generationLeaseUntil: admin.firestore.Timestamp.fromMillis(
+          now.toMillis() + GENERATION_LEASE_SECONDS * 1000
+        ),
+        lastGenerationRequestAt: now,
+        generationWindowStartedAt: hourlyWindowStart,
+        generationCountInWindow: hourlyCount + 1,
+        generationDay: currentUtcDay,
+        generationCountToday: dailyCount + 1,
+        credits: currentCredits - creditsRequired,
       });
+      transaction.set(
+        globalUsageRef,
+        {
+          hourlyWindowStartedAt: globalHourlyWindowStart,
+          hourlyCount: globalHourlyCount + 1,
+          day: currentUtcDay,
+          dailyCount: globalDailyCount + 1,
+          updatedAt: now,
+        },
+        { merge: true }
+      );
 
       console.log(
         `Rate limit: User ${uid} acquired generation slot. ` +
-        `Active: ${activeGenerations + 1}/${MAX_CONCURRENT_GENERATIONS}`
+        `Active: 1/${MAX_CONCURRENT_GENERATIONS}, ` +
+        `hourly: ${hourlyCount + 1}/${MAX_GENERATION_ATTEMPTS_PER_HOUR}, ` +
+        `daily: ${dailyCount + 1}/${MAX_GENERATION_ATTEMPTS_PER_DAY}, ` +
+        `global hourly: ${globalHourlyCount + 1}/${MAX_GLOBAL_GENERATION_ATTEMPTS_PER_HOUR}, ` +
+        `global daily: ${globalDailyCount + 1}/${MAX_GLOBAL_GENERATION_ATTEMPTS_PER_DAY}`
       );
     });
 
@@ -210,33 +376,29 @@ export async function releaseGenerationSlot(
       const currentCredits = userData.credits ?? 0;
       const activeGenerations = userData.activeGenerations ?? 0;
 
-      // Calculate new values
-      // Always decrement activeGenerations (min 0 to prevent negative)
-      const newActiveGenerations = Math.max(0, activeGenerations - 1);
-
-      // Only consume credits if generation was successful
-      let newCredits = currentCredits;
-      if (success) {
-        newCredits = Math.max(0, currentCredits - creditsToConsume);
-      }
+      // Credits were reserved before the API request. Refund only on failure.
+      const newCredits = success
+        ? currentCredits
+        : currentCredits + creditsToConsume;
 
       // Update atomically
       const updateData: Record<string, unknown> = {
-        activeGenerations: newActiveGenerations,
+        activeGenerations: Math.max(0, activeGenerations - 1),
+        generationLeaseUntil: admin.firestore.FieldValue.delete(),
       };
 
       if (success) {
         // Only update credits and lastGenerationAt on success
-        updateData.credits = newCredits;
         updateData.lastGenerationAt = admin.firestore.Timestamp.now();
         console.log(
-          `Generation success: User ${uid} consumed ${creditsToConsume} credit(s). ` +
-          `Remaining: ${newCredits}, Active generations: ${newActiveGenerations}`
+          `Generation success: User ${uid} kept ${creditsToConsume} reserved credit(s). ` +
+          `Remaining: ${newCredits}`
         );
       } else {
+        updateData.credits = newCredits;
         console.log(
-          `Generation failed: User ${uid} - credits NOT consumed. ` +
-          `Current: ${currentCredits}, Active generations: ${newActiveGenerations}`
+          `Generation failed: User ${uid} refunded ${creditsToConsume} credit(s). ` +
+          `Balance: ${newCredits}`
         );
       }
 

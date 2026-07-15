@@ -30,6 +30,8 @@ import { defineSecret } from 'firebase-functions/params';
 import * as admin from 'firebase-admin';
 import { resolveTierForCountry } from './tiers';
 import { webhookGrantsEnabledSafe } from './config-flags';
+import { deriveIdentityKey } from './identity';
+import { PACK_CREDITS } from './products';
 
 // Initialize Firebase Admin if not already initialized
 if (!admin.apps.length) {
@@ -208,6 +210,29 @@ export const initializeUserCredits = onCall(
     const { country } = (request.data ?? {}) as { country?: string };
     const policy = await resolveTierForCountry(country);
 
+    // ANTI-FARM: derive a stable, non-PII identity key from the auth token and
+    // check whether this sign-in identity already received its one-time free
+    // allowance (e.g. under a previous account that was deleted and recreated).
+    // Read the ledger BEFORE the transaction — the ledger only transitions
+    // absent -> present, and per-uid first-init is already guarded by the
+    // credits check below, so no atomicity is lost. Fails OPEN: any error or an
+    // underivable identity leaves `identityKey` null and grants normally.
+    const identityKey = deriveIdentityKey(request.auth.token);
+    const ledgerRef = identityKey
+      ? db.collection('identityLedger').doc(identityKey)
+      : null;
+    let alreadyUsedFreeTier = false;
+    if (ledgerRef) {
+      try {
+        const ledgerSnap = await ledgerRef.get();
+        alreadyUsedFreeTier = ledgerSnap.exists;
+      } catch (ledgerErr) {
+        // Fail open — never block a grant on a ledger read error.
+        console.error(`identityLedger read failed for user ${uid}; granting normally:`, ledgerErr);
+        alreadyUsedFreeTier = false;
+      }
+    }
+
     try {
       const result = await db.runTransaction(async (transaction) => {
         const userDoc = await transaction.get(userRef);
@@ -232,11 +257,17 @@ export const initializeUserCredits = onCall(
         // First-time initialization: apply the region tier.
         const now = admin.firestore.Timestamp.now();
 
+        // If this identity already consumed its free tier on a prior account,
+        // grant ZERO free credits and mark onboarding as used so the recreated
+        // account cannot re-farm the free wow-generation. Purchases still work.
+        const initialCredits = alreadyUsedFreeTier ? 0 : policy.initialCredits;
+        const freeMonthlyCredits = alreadyUsedFreeTier ? 0 : policy.freeMonthlyCredits;
+
         const creditData: Record<string, unknown> = {
           plan: 'free',
-          credits: policy.initialCredits,
+          credits: initialCredits,
           maxCredits: policy.maxCredits,
-          freeMonthlyCredits: policy.freeMonthlyCredits,
+          freeMonthlyCredits: freeMonthlyCredits,
           tier: policy.tier,
           freeOnboardingAllowed: policy.freeOnboardingAllowed,
           blocked: policy.blocked,
@@ -244,14 +275,24 @@ export const initializeUserCredits = onCall(
           lastMonthlyGrant: now,
           createdAt: userData?.createdAt || now,
         };
+        if (alreadyUsedFreeTier) {
+          // Block the free onboarding generation for the recreated account —
+          // the existing usedFreeOnboardingGeneration check in
+          // generateOnboardingOutfit then routes them straight to the paywall.
+          creditData.usedFreeOnboardingGeneration = true;
+          creditData.returningIdentity = true;
+        }
 
         // Use set with merge to preserve existing profile fields
         transaction.set(userRef, creditData, { merge: true });
 
-        console.log(`Credits initialized for user ${uid}: tier=${policy.tier}, credits=${policy.initialCredits}`);
+        console.log(
+          `Credits initialized for user ${uid}: tier=${policy.tier}, credits=${initialCredits}` +
+          (alreadyUsedFreeTier ? ' (returning identity — free tier withheld)' : '')
+        );
         return {
           alreadyInitialized: false,
-          credits: policy.initialCredits,
+          credits: initialCredits,
           maxCredits: policy.maxCredits,
           plan: 'free',
           tier: policy.tier,
@@ -259,6 +300,28 @@ export const initializeUserCredits = onCall(
           blocked: policy.blocked,
         };
       });
+
+      // ANTI-FARM: record/refresh this identity in the ledger (best-effort, off
+      // the critical path). Written for BOTH first-init and already-init logins
+      // so existing users get fingerprinted on their next open — closing the
+      // one-time gap where a pre-existing account could be deleted and recreated
+      // once before the ledger knew about it. Admin SDK write, denied to
+      // clients by the Firestore rules. Never throws.
+      if (ledgerRef) {
+        try {
+          const now = admin.firestore.Timestamp.now();
+          await ledgerRef.set(
+            {
+              everGranted: true,
+              lastUid: uid,
+              lastSeenAt: now,
+            },
+            { merge: true }
+          );
+        } catch (ledgerWriteErr) {
+          console.error(`identityLedger write failed for user ${uid} (non-fatal):`, ledgerWriteErr);
+        }
+      }
 
       return {
         success: true,
@@ -842,6 +905,115 @@ export const handleCreditTopUp = onCall(
       }
       console.error(`Error processing credit top-up for user ${uid}:`, error);
       throw new HttpsError('internal', 'Failed to process credit top-up');
+    }
+  }
+);
+
+/**
+ * grantCreditPack - OS-agnostic one-time credit pack grant (40 / 15 / 5).
+ *
+ * The single callable used by the current paywall for ALL credit packs. Looks
+ * up the credit amount from PACK_CREDITS by the store product id (works for
+ * both App Store and Play ids), verifies the purchase with RevenueCat, and
+ * grants once (idempotent via processedTransactions). Defers to the webhook
+ * when it is the live granter. Purchased credits are NEVER capped.
+ *
+ * (The older handleCreditTopUp / handleCreditTopUp5Pack callables are kept so
+ * already-installed app versions keep working; new builds use this one.)
+ */
+export const grantCreditPack = onCall(
+  {
+    memory: '256MiB',
+    secrets: [REVENUECAT_API_KEY],
+    enforceAppCheck: true,
+  },
+  async (request) => {
+    if (!request.auth) {
+      throw new HttpsError('unauthenticated', 'You must be logged in to purchase credits');
+    }
+    const uid = request.auth.uid;
+    const { productId, transactionId } = request.data as {
+      productId?: string;
+      transactionId?: string;
+    };
+
+    if (!productId || typeof productId !== 'string') {
+      throw new HttpsError('invalid-argument', 'Product ID is required');
+    }
+    const creditsToAdd = PACK_CREDITS[productId];
+    if (!creditsToAdd) {
+      throw new HttpsError('invalid-argument', `Unknown credit pack product: ${productId}`);
+    }
+    if (!transactionId || typeof transactionId !== 'string') {
+      throw new HttpsError('invalid-argument', 'Transaction ID is required for purchase verification');
+    }
+
+    // CUTOVER: defer to the webhook when it's the live granter (fail-open —
+    // the user already paid, so never error on a flag-read blip).
+    if (await webhookGrantsEnabledSafe()) {
+      console.log(`grantCreditPack deferred to webhook for ${uid}, txn: ${transactionId}`);
+      return { success: true, creditsAdded: creditsToAdd, deferredToWebhook: true };
+    }
+
+    console.log(`Processing ${creditsToAdd}-credit pack for user ${uid}, txn: ${transactionId}`);
+    const userRef = db.collection('users').doc(uid);
+    const transactionRef = db.collection('processedTransactions').doc(transactionId);
+
+    try {
+      const existingTransaction = await transactionRef.get();
+      if (existingTransaction.exists) {
+        throw new HttpsError(
+          'already-exists',
+          'This purchase has already been processed. If you believe this is an error, please contact support.'
+        );
+      }
+
+      const isValid = await verifyOneTimePurchase(
+        uid,
+        transactionId,
+        productId,
+        REVENUECAT_API_KEY.value()
+      );
+      if (!isValid) {
+        throw new HttpsError(
+          'failed-precondition',
+          'Purchase verification failed. Please try again or contact support.'
+        );
+      }
+
+      const result = await db.runTransaction(async (transaction) => {
+        const userDoc = await transaction.get(userRef);
+        if (!userDoc.exists) {
+          throw new HttpsError('not-found', 'User profile not found. Please try signing out and back in.');
+        }
+        const userData = userDoc.data() as Partial<UserCredits>;
+        const currentCredits = userData.credits ?? 0;
+        const newCredits = currentCredits + creditsToAdd; // purchased credits uncapped
+        transaction.update(userRef, { credits: newCredits });
+        transaction.set(transactionRef, {
+          uid,
+          productId,
+          transactionId,
+          creditsGranted: creditsToAdd,
+          processedAt: admin.firestore.Timestamp.now(),
+        });
+        return { creditsAdded: creditsToAdd, newBalance: newCredits, previousBalance: currentCredits };
+      });
+
+      console.log(
+        `User ${uid} purchased ${result.creditsAdded}-credit pack. ` +
+          `Balance: ${result.previousBalance} → ${result.newBalance}`
+      );
+      return {
+        success: true,
+        creditsAdded: result.creditsAdded,
+        newBalance: result.newBalance,
+        message: `Added ${result.creditsAdded} credits successfully`,
+      };
+    } catch (error) {
+      if (error instanceof HttpsError) throw error;
+      console.error(`Error processing credit pack for user ${uid}:`, error);
+      throw new HttpsError('internal', 'Failed to process credit purchase');
     }
   }
 );

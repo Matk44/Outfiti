@@ -118,10 +118,10 @@ class _OnboardingScreen6State extends State<OnboardingScreen6> {
 
                 const SizedBox(height: 16),
 
-                // Locked selfie — compact circular photo, no change button
+                // Match the first picker and Describe screen photo treatment.
                 Container(
-                  width: 96,
-                  height: 96,
+                  width: 120,
+                  height: 120,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     border: Border.all(
@@ -140,8 +140,8 @@ class _OnboardingScreen6State extends State<OnboardingScreen6> {
                     child: Image.memory(
                       widget.userImage,
                       fit: BoxFit.cover,
-                      width: 96,
-                      height: 96,
+                      width: 120,
+                      height: 120,
                     ),
                   ),
                 ).animate().fadeIn(duration: 400.ms).scale(
@@ -214,18 +214,21 @@ class _OnboardingScreen6State extends State<OnboardingScreen6> {
 
                 const SizedBox(height: 12),
 
-                // Picker body
+                // Once the selfie is compact, use the remaining height for the
+                // same vertical, multi-row gallery shown on Describe and the
+                // first onboarding picker.
                 Expanded(
-                  child: SingleChildScrollView(
-                    child: _mode == _PickerMode.styles
-                        ? OutfitStyleIsland(
-                            selectedStyle: _selectedOutfit,
-                            onStyleSelected: (style) {
-                              setState(() => _selectedOutfit = style);
-                            },
-                          )
-                        : _buildDescriptionInput(theme, colorScheme),
-                  ),
+                  child: _mode == _PickerMode.styles
+                      ? OutfitStyleIsland(
+                          expandGrid: true,
+                          selectedStyle: _selectedOutfit,
+                          onStyleSelected: (style) {
+                            setState(() => _selectedOutfit = style);
+                          },
+                        )
+                      : SingleChildScrollView(
+                          child: _buildDescriptionInput(theme, colorScheme),
+                        ),
                 ),
 
                 const SizedBox(height: 12),
